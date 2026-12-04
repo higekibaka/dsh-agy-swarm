@@ -108,7 +108,21 @@ const AGY_WORKER_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const MCP_STDIO_ENTRY = path.join(__dirname, 'src', 'mcp-stdio-entry.js');
 const AGY_PROGRESS_THROTTLE_MS = 500;
 const AGY_AUTO_ARCHIVE_TAG = '[自动归档 · 未显式调用 post_message]';
+const AGY_SILENT_NOOP_RE = /^\[(?:noop|休眠)\]$/i;
 const AGY_EMPTY_TURN_MESSAGE = 'agy 本轮未调用 post_message 且未输出任何文本';
+
+function isAgySilentNoopOutput(text) {
+  return typeof text === 'string' && AGY_SILENT_NOOP_RE.test(text.trim());
+}
+
+/** 仅识别行首为 `[自动归档 · ...]` 或 `@<收件人> [自动归档 · ...]` 的自动归档帖，避免正文引用误判。 */
+function isAutoArchivedMessage(msg) {
+  const text = typeof msg?.text === 'string' ? msg.text.trimStart() : '';
+  if (!text) return false;
+  if (text.startsWith(AGY_AUTO_ARCHIVE_TAG)) return true;
+  const firstLine = text.split('\n', 1)[0];
+  return /^@[^\s]+\s+/.test(firstLine) && firstLine.replace(/^@[^\s]+\s+/, '').startsWith(AGY_AUTO_ARCHIVE_TAG);
+}
 const AGY_RESUME_RESET_NOTICE = 'ACP 历史会话未能恢复，已以新会话继续';
 /** 宿主自带 Node 运行时相对安装根的片段（绝对路径由 process.resourcesPath / execPath 现算）。 */
 const NODE_RUNTIME_RELATIVE_DIRS = Object.freeze([
@@ -503,20 +517,55 @@ function mergeAgyUsage(previous, lastTurnTokens) {
   });
 }
 
-/** 精确允许自动放行的两个留言板桥工具名（禁止宽泛前缀与实例后缀匹配）。 */
+/** 留言板桥暴露的全部工具名（与 `src/mcp-bridge-server.js` 的 BRIDGE_TOOLS 保持一致）。 */
+const SWARM_BRIDGE_TOOL_NAMES = Object.freeze(['read_board', 'post_message']);
+const SWARM_BRIDGE_TOOL_NAME_SET = new Set(SWARM_BRIDGE_TOOL_NAMES);
+
+/** 精确允许自动放行的默认留言板桥工具名（保留导出供兼容调用与单测）。 */
 const SWARM_BRIDGE_AUTO_APPROVE_TOOLS = Object.freeze([
   `mcp_${SWARM_MCP_SERVER_NAME}_read_board`,
   `mcp_${SWARM_MCP_SERVER_NAME}_post_message`,
 ]);
-const SWARM_BRIDGE_AUTO_APPROVE_SET = new Set(SWARM_BRIDGE_AUTO_APPROVE_TOOLS);
+const SWARM_MCP_SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 /** `agy acp` 会把自己挂载的 MCP 调用包装成通用工具名，真实服务/工具名放在参数里。 */
 const ACP_MCP_WRAPPER_TOOL = 'call_mcp_tool';
 const BRIDGE_SERVER_FIELDS = Object.freeze(['ServerName', 'serverName', 'server_name']);
 const BRIDGE_TOOL_FIELDS = Object.freeze(['ToolName', 'toolName', 'tool_name']);
-/** 留言板桥暴露的全部工具名（与 `src/mcp-bridge-server.js` 的 BRIDGE_TOOLS 保持一致）。 */
-const SWARM_BRIDGE_TOOL_NAMES = Object.freeze(['read_board', 'post_message']);
-const SWARM_BRIDGE_TOOL_NAME_SET = new Set(SWARM_BRIDGE_TOOL_NAMES);
+
+/**
+ * 为外部 ACP 成员生成唯一的 MCP 桥服务名：`dsh_swarm_bridge_<8位小写十六进制>`。
+ *
+ * 共享 `agy acp` 进程维护进程级 MCP 服务池：
+ * - 多成员传固定名 `dsh_swarm_bridge`（但 `--auth-file` 不同）会触发同名碰撞而被追加哈希后缀；
+ * - 传唯一服务名时 `agy acp` 原样保留不加额外后缀；
+ * - 同一成员基于其强随机 `memberSessionId` 与 `(coordinatorSessionId, memberName, nodePath, authFilePath)`
+ *   派生稳定唯一名，跨轮续聊与重建会话时保持同配置复用，避免每轮换名在 `agy acp` 中残留旧 MCP 子进程与重复工具声明。
+ *
+ * @param {object} [params]
+ * @returns {string}
+ */
+function makeSwarmBridgeServerName({
+  coordinatorSessionId = '',
+  memberSessionId = '',
+  memberName = '',
+  nodePath = '',
+  authFilePath = '',
+} = {}) {
+  const hasIdentity = Boolean(
+    coordinatorSessionId || memberSessionId || memberName || nodePath || authFilePath
+  );
+  const suffix = hasIdentity
+    ? crypto
+        .createHash('sha256')
+        .update(
+          `${coordinatorSessionId}\u0000${memberSessionId}\u0000${memberName}\u0000${nodePath}\u0000${authFilePath}`
+        )
+        .digest('hex')
+        .slice(0, 8)
+    : crypto.randomBytes(4).toString('hex');
+  return `${SWARM_MCP_SERVER_NAME}_${suffix}`;
+}
 
 /**
  * 归一化一个可能的 MCP 参数槽位（`args` / `rawInput`）。
@@ -562,49 +611,64 @@ function collectBridgeFieldValues(payload, fields) {
 }
 
 /**
- * 判断工具名是否属于本回合挂载的留言板桥。
+ * 构造绑定到指定 MCP 桥服务名的严格白名单判定闭包（fail-closed）。
  *
- * 两种形态都接受，其余一律拒绝（fail-closed）：
- * 1. 直连名：精确等于 `mcp_dsh_swarm_bridge_read_board` / `mcp_dsh_swarm_bridge_post_message`，
- *    任何前缀相近或带实例后缀的名字（`mcp_dsh_swarm_bridge_evil`、`mcp_dsh_swarm_bridge_<hash>_read_board`）都不放行；
- * 2. 包装名：`call_mcp_tool` 且 `args` / `rawInput` 中解析出的服务名精确等于 `dsh_swarm_bridge`、
+ * 两种形态都接受，其余一律拒绝：
+ * 1. 直连名：精确等于 `mcp_${serverName}_read_board` / `mcp_${serverName}_post_message`，
+ *    任何前缀相近、裸固定名（当 `serverName` 为成员专属名时）、其他随机名或额外追加后缀都不放行；
+ * 2. 包装名：`call_mcp_tool` 且 `args` / `rawInput` 中解析出的服务名精确等于 `serverName`、
  *    工具名精确属于 `read_board` / `post_message`；双源冲突、同对象别名冲突、非法 JSON、
- *    任一侧非字符串都判该次调用不可信并拒绝。
+ *    空串或空白、任一侧非字符串都判该次调用不可信并拒绝。
  *
- * @param {unknown} name ACP 上报的工具名
- * @param {unknown} [toolCall] ACP 上报的 toolCall 载荷
- * @returns {boolean} 是否可以自动放行
+ * 若 `serverName` 缺失或非法，返回恒为 `false` 的 fail-closed 判定函数。
+ *
+ * @param {unknown} expectedServerName 本轮签发的 MCP 桥服务名
+ * @returns {(name: unknown, toolCall?: unknown) => boolean} 是否可以自动放行
  */
-function isSwarmBridgeToolName(name, toolCall) {
-  if (typeof name !== 'string' || name === '') return false;
-  if (SWARM_BRIDGE_AUTO_APPROVE_SET.has(name)) return true;
-  if (name !== ACP_MCP_WRAPPER_TOOL) return false;
-  if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return false;
-
-  const payloads = [];
-  for (const raw of [toolCall.args, toolCall.rawInput]) {
-    const payload = normalizeWrappedMcpPayload(raw);
-    if (payload === false) return false;
-    if (payload === null) continue;
-    payloads.push(payload);
+function createSwarmBridgeToolMatcher(expectedServerName) {
+  if (
+    typeof expectedServerName !== 'string' ||
+    !SWARM_MCP_SERVER_NAME_RE.test(expectedServerName)
+  ) {
+    return () => false;
   }
-  if (payloads.length === 0) return false;
+  const directApproveSet = new Set(
+    SWARM_BRIDGE_TOOL_NAMES.map((tool) => `mcp_${expectedServerName}_${tool}`)
+  );
+  return function matchSwarmBridgeToolName(name, toolCall) {
+    if (typeof name !== 'string' || name === '') return false;
+    if (directApproveSet.has(name)) return true;
+    if (name !== ACP_MCP_WRAPPER_TOOL) return false;
+    if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return false;
 
-  const servers = new Set();
-  const tools = new Set();
-  for (const payload of payloads) {
-    const serverValues = collectBridgeFieldValues(payload, BRIDGE_SERVER_FIELDS);
-    if (serverValues === null) return false;
-    const toolValues = collectBridgeFieldValues(payload, BRIDGE_TOOL_FIELDS);
-    if (toolValues === null) return false;
-    for (const value of serverValues) servers.add(value);
-    for (const value of toolValues) tools.add(value);
-  }
-  if (servers.size !== 1 || tools.size !== 1) return false;
-  const [serverName] = servers;
-  const [toolName] = tools;
-  return serverName === SWARM_MCP_SERVER_NAME && SWARM_BRIDGE_TOOL_NAME_SET.has(toolName);
+    const payloads = [];
+    for (const raw of [toolCall.args, toolCall.rawInput]) {
+      const payload = normalizeWrappedMcpPayload(raw);
+      if (payload === false) return false;
+      if (payload === null) continue;
+      payloads.push(payload);
+    }
+    if (payloads.length === 0) return false;
+
+    const servers = new Set();
+    const tools = new Set();
+    for (const payload of payloads) {
+      const serverValues = collectBridgeFieldValues(payload, BRIDGE_SERVER_FIELDS);
+      if (serverValues === null) return false;
+      const toolValues = collectBridgeFieldValues(payload, BRIDGE_TOOL_FIELDS);
+      if (toolValues === null) return false;
+      for (const value of serverValues) servers.add(value);
+      for (const value of toolValues) tools.add(value);
+    }
+    if (servers.size !== 1 || tools.size !== 1) return false;
+    const [serverName] = servers;
+    const [toolName] = tools;
+    return serverName === expectedServerName && SWARM_BRIDGE_TOOL_NAME_SET.has(toolName);
+  };
 }
+
+/** 兼容默认固定桥服务名 `dsh_swarm_bridge` 的白名单判定导出。 */
+const isSwarmBridgeToolName = createSwarmBridgeToolMatcher(SWARM_MCP_SERVER_NAME);
 
 /** `agy`、`agy/…`、`agy-acp`、`agy-acp/…`（大小写不敏感）路由到可选外部 ACP 后端。 */
 function isAgyModelSpec(raw) {
@@ -680,10 +744,12 @@ function interpretPlanModeState(state) {
   const boolKeys = ['active', 'pending', 'selected', 'enabled'];
   let hasExplicitBool = false;
   for (const key of boolKeys) {
-    if (typeof state[key] === 'boolean') {
-      hasExplicitBool = true;
-      if (state[key] === true) return true;
-    }
+    if (!Object.prototype.hasOwnProperty.call(state, key)) continue;
+    const value = state[key];
+    if (value === undefined) continue;
+    if (typeof value !== 'boolean') return undefined;
+    hasExplicitBool = true;
+    if (value === true) return true;
   }
   let hasValidNonPlanMode = false;
   if (typeof state.mode === 'string' && state.mode.trim() !== '') {
@@ -699,10 +765,16 @@ function interpretPlanModeState(state) {
 /**
  * 读取调用方（父会话）的 Plan 状态（严格 fail-closed）。
  *
- * 取值顺序：`get(agent)`（宿主真实签名）→ `get(agent.session)`（兼容把 Session
- * 当参数的历史/替身签名）→ `selectedActive(session)` + `loggedActive(session)`
- * 组合判定 → `isActive(session || agent)`。任何抛错、服务缺失、无法判定形状都
- * 退回 `true`，绝不放宽权限。
+ * 服务获取顺序：
+ * 1. 优先读 `planMode` 服务（先 `agent?.ctx`，再 `ctx`）：`get(agent)`（宿主真实签名）→
+ *    `get(agent.session)`（兼容把 Session 当参数的历史/替身签名）→
+ *    `selectedActive(session)` + `loggedActive(session)` 组合判定 → `isActive(session || agent)`；
+ * 2. 当 `planMode` 服务缺失（`null` / `undefined`，例如 DSH 桌面端在 Agent Preset 中按
+ *    `isolate: { planMode: true }` 隔离了 `planMode`）时，回退读宿主平面 `sessionProjections`
+ *    （先 `agent?.ctx`，再 `ctx`）：调用 `snapshot(session, ['plan'])` 并将 `values?.plan`
+ *    交由 `interpretPlanModeState` 判定。
+ *
+ * 任何抛错、服务缺失、session 缺失或无法判定形状都退回 `true`，绝不放宽权限。
  *
  * @param {object} ctx 插件上下文
  * @param {object} agent 触发本次调用的 Agent
@@ -713,26 +785,78 @@ function readCallerPlanMode(ctx, agent) {
   try {
     if (agent?.ctx && typeof agent.ctx.get === 'function') {
       svc = agent.ctx.get('planMode');
-    } else if (agent?.ctx?.planMode) {
+    } else if (agent?.ctx?.planMode !== undefined) {
       svc = agent.ctx.planMode;
     }
   } catch {
     return true;
   }
-  if (!svc) {
+  if (svc === null || svc === undefined) {
     try {
       if (ctx && typeof ctx.get === 'function') {
         svc = ctx.get('planMode');
-      } else if (ctx?.planMode) {
+      } else if (ctx?.planMode !== undefined) {
         svc = ctx.planMode;
       }
     } catch {
       return true;
     }
   }
-  if (!svc || typeof svc !== 'object') return true;
 
   const session = agent && typeof agent === 'object' ? agent.session : undefined;
+
+  if (svc === null || svc === undefined) {
+    let projSvc = null;
+    try {
+      if (agent?.ctx && typeof agent.ctx.get === 'function') {
+        projSvc = agent.ctx.get('sessionProjections');
+      } else if (agent?.ctx?.sessionProjections !== undefined) {
+        projSvc = agent.ctx.sessionProjections;
+      }
+    } catch {
+      return true;
+    }
+    if (projSvc === null || projSvc === undefined) {
+      try {
+        if (ctx && typeof ctx.get === 'function') {
+          projSvc = ctx.get('sessionProjections');
+        } else if (ctx?.sessionProjections !== undefined) {
+          projSvc = ctx.sessionProjections;
+        }
+      } catch {
+        return true;
+      }
+    }
+    if (
+      session === undefined ||
+      session === null ||
+      !projSvc ||
+      typeof projSvc !== 'object' ||
+      typeof projSvc.snapshot !== 'function'
+    ) {
+      return true;
+    }
+    let snap;
+    try {
+      snap = projSvc.snapshot(session, ['plan']);
+    } catch {
+      return true;
+    }
+    const values =
+      snap &&
+      typeof snap === 'object' &&
+      !Array.isArray(snap) &&
+      snap.values &&
+      typeof snap.values === 'object' &&
+      !Array.isArray(snap.values)
+        ? snap.values
+        : null;
+    if (!values || !Object.prototype.hasOwnProperty.call(values, 'plan')) return true;
+    const verdict = interpretPlanModeState(values.plan);
+    return verdict !== undefined ? verdict : true;
+  }
+
+  if (typeof svc !== 'object') return true;
   const readBoolean = (fn) => {
     try {
       const result = fn();
@@ -4059,6 +4183,21 @@ class SwarmHostController {
     };
   }
 
+  /** 判断唤醒该成员的触发消息是否全部来自 `[自动归档]` 帖（用于阻断双 ACP 成员自动归档乒乓死循环）。 */
+  _isTriggeredOnlyByAutoArchive(store, member, batch) {
+    if (!Array.isArray(batch) || batch.length === 0) return false;
+    const triggering = [];
+    for (const msg of batch) {
+      try {
+        if (store.doesMessageTriggerMember(member, msg, true)) triggering.push(msg);
+      } catch {
+        // ignore malformed message
+      }
+    }
+    if (triggering.length === 0) return false;
+    return triggering.every((msg) => isAutoArchivedMessage(msg));
+  }
+
   /** 由最后一条命中该成员门铃的消息作者充当「触发者」（自动归档的默认收件人）。 */
   _pickTriggerAuthor(store, member, batch) {
     if (!Array.isArray(batch) || batch.length === 0) return '';
@@ -4215,7 +4354,7 @@ class SwarmHostController {
    * 任一步失败直接抛错（绝不让 _wakeMember 过早 ackWakeDelivery）；
    * 阶段二（非阻塞后台）：接受派发后立即在后台启动 _executeAgyMemberTurn。
    */
-  async _startAgyMemberTurn(store, member, bodyText, { triggerAuthor, isInitial = false } = {}) {
+  async _startAgyMemberTurn(store, member, bodyText, { batch, triggerAuthor, isInitial = false } = {}) {
     const agySvc = this._getAgyService();
     if (!agySvc || typeof agySvc.runDirectTurn !== 'function') {
       throw new Error(
@@ -4289,11 +4428,22 @@ class SwarmHostController {
       }
       const turnPolicy = this._resolveAgyTurnPolicy(store, fresh);
       const hadPreviousSession = Boolean(fresh.agySessionId);
+      const triggeredByAutoArchive =
+        isInitial !== true && this._isTriggeredOnlyByAutoArchive(store, fresh, batch);
+      const authFilePath = bridge.defaultAuthFilePath(store.coordinatorSessionId, fresh.name);
+      const mcpServerName = makeSwarmBridgeServerName({
+        coordinatorSessionId: store.coordinatorSessionId,
+        memberSessionId: fresh.sessionId,
+        memberName: fresh.name,
+        nodePath,
+        authFilePath,
+      });
       const promptText = buildAgyWorkerPromptEnvelope({
         member: fresh,
         coordinatorSessionId: store.coordinatorSessionId,
         body: bodyText,
         isInitial: isInitial === true || !hadPreviousSession,
+        mcpServerName,
       });
 
       // 全部前置准备完成：落盘 epoch / working 并签发本轮 Token，至此正式接受派发。
@@ -4312,6 +4462,7 @@ class SwarmHostController {
         memberName: fresh.name,
         memberSessionId: fresh.sessionId,
         activationEpoch: epoch,
+        authFilePath,
       });
 
       turn.promise = this._trackOp(
@@ -4326,7 +4477,9 @@ class SwarmHostController {
           grant,
           turnPolicy,
           nodePath,
+          mcpServerName,
           hadPreviousSession,
+          triggeredByAutoArchive,
         })
       ).catch(() => {});
       return { epoch };
@@ -4404,7 +4557,9 @@ class SwarmHostController {
     grant,
     turnPolicy,
     nodePath,
+    mcpServerName,
     hadPreviousSession,
+    triggeredByAutoArchive = false,
   }) {
     // 让出到下一个宏任务，保证 _wakeMember 的 ackWakeDelivery 先于任何收尾落盘。
     await new Promise((resolve) => setImmediate(resolve));
@@ -4456,6 +4611,17 @@ class SwarmHostController {
       const effectiveAccessMode =
         turnPolicy.accessMode === 'danger-full-access' ? 'full-access' : turnPolicy.accessMode;
       const allowedWriteRoots = fresh.cwd ? [fresh.cwd] : [];
+      const bridgeServerName =
+        typeof mcpServerName === 'string' && SWARM_MCP_SERVER_NAME_RE.test(mcpServerName)
+          ? mcpServerName
+          : makeSwarmBridgeServerName({
+              coordinatorSessionId: store.coordinatorSessionId,
+              memberSessionId: fresh.sessionId,
+              memberName: fresh.name,
+              nodePath,
+              authFilePath: grant.authFilePath,
+            });
+      const autoApproveToolNames = createSwarmBridgeToolMatcher(bridgeServerName);
       result = await agySvc.runDirectTurn({
         workerKey: fresh.agyWorkerName,
         cwd: fresh.cwd || undefined,
@@ -4467,13 +4633,13 @@ class SwarmHostController {
         acpSessionId: fresh.agySessionId || undefined,
         mcpServers: [
           {
-            name: SWARM_MCP_SERVER_NAME,
+            name: bridgeServerName,
             command: nodePath,
             args: [MCP_STDIO_ENTRY, '--auth-file', grant.authFilePath],
             env: [{ name: 'DSH_SWARM_BRIDGE_AUTH_FILE', value: grant.authFilePath }],
           },
         ],
-        autoApproveToolNames: isSwarmBridgeToolName,
+        autoApproveToolNames,
         signal: turnSignal,
         onProgress,
       });
@@ -4505,6 +4671,7 @@ class SwarmHostController {
         triggerAuthor,
         epoch,
         hadPreviousSession,
+        triggeredByAutoArchive,
       });
     } catch {
       // 收尾记账失败不得冒成未处理拒绝
@@ -4521,6 +4688,7 @@ class SwarmHostController {
     triggerAuthor,
     epoch,
     hadPreviousSession = false,
+    triggeredByAutoArchive = false,
   }) {
     if (this.disposed || store.closed) return;
     const fresh = store.getMember(member.name);
@@ -4614,25 +4782,36 @@ class SwarmHostController {
       return;
     }
 
-    // 象限 2：漏调 post_message 的纯文本回复 → 自动补 @触发者 归档到 #main
+    // 象限 1b：显式静默休眠标记（如被误唤醒且经核对确实无需回复时仅输出 `[noop]` / `[休眠]`）
+    if (isAgySilentNoopOutput(trimmed)) {
+      store.updateMemberRuntimeState(fresh.sessionId, { lastError: '', activity: '' });
+      this.handleMemberIdle(fresh.sessionId);
+      return;
+    }
+
+    // 象限 2：漏调 post_message 的纯文本回复 → 自动归档到 #main。
+    // 若本轮仅由另一条 `[自动归档]` 帖触发，则静默归档（不补 @收件人、不触发 _dispatchPostWakes），
+    // 彻底阻断双 ACP 成员之间的「自动归档乒乓死循环」。
     store.updateMemberRuntimeState(fresh.sessionId, { lastError: '', activity: '' });
     let outcome = null;
     try {
       const archiveBody = resumeFailed ? `[注：${AGY_RESUME_RESET_NOTICE}]\n${trimmed}` : trimmed;
-      outcome = this._autoArchiveAgyOutput(store, fresh, archiveBody, triggerAuthor);
+      outcome = this._autoArchiveAgyOutput(store, fresh, archiveBody, triggerAuthor, {
+        suppressWake: triggeredByAutoArchive,
+      });
     } catch (err) {
       store.updateMemberRuntimeState(fresh.sessionId, {
         lastError: redactErrorText(`自动归档 agy 回复失败：${extractErrorMessage(err)}`),
       });
     }
     this.handleMemberIdle(fresh.sessionId);
-    if (outcome) {
+    if (outcome && !triggeredByAutoArchive) {
       this._dispatchPostWakes(store, outcome).catch(() => {});
     }
   }
 
-  /** 把漏调 post_message 的纯文本回复归档到 #main（必要时补齐 @收件人）。 */
-  _autoArchiveAgyOutput(store, member, trimmed, triggerAuthor) {
+  /** 把漏调 post_message 的纯文本回复归档到 #main（必要时补齐 @收件人；suppressWake 时静默留档不补 @）。 */
+  _autoArchiveAgyOutput(store, member, trimmed, triggerAuthor, { suppressWake = false } = {}) {
     let hasDoorbell = false;
     let parseable = true;
     try {
@@ -4643,6 +4822,10 @@ class SwarmHostController {
         bells.broadcast === true;
     } catch {
       parseable = false;
+    }
+    if (suppressWake) {
+      const body = parseable ? trimmed : fenceAroundText(trimmed);
+      return store.postMessage(member.name, `${AGY_AUTO_ARCHIVE_TAG}\n\n${body}`);
     }
     if (parseable && hasDoorbell) {
       return store.postMessage(member.name, `${AGY_AUTO_ARCHIVE_TAG}\n${trimmed}`);
@@ -5802,6 +5985,8 @@ module.exports = {
   MCP_STDIO_ENTRY,
   AGY_PROGRESS_THROTTLE_MS,
   AGY_AUTO_ARCHIVE_TAG,
+  isAgySilentNoopOutput,
+  isAutoArchivedMessage,
   AGY_EMPTY_TURN_MESSAGE,
   AGY_RESUME_RESET_NOTICE,
   formatAgyEmptyTurnError,
@@ -5817,6 +6002,8 @@ module.exports = {
   describeAgyProgress,
   extractAgyTurnUsage,
   mergeAgyUsage,
+  makeSwarmBridgeServerName,
+  createSwarmBridgeToolMatcher,
   isSwarmBridgeToolName,
   isAgyModelSpec,
   isAgyModelRoute,

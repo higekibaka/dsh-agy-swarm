@@ -1,5 +1,15 @@
 # 变更日志
 
+## [0.3.1] - 2026-12-04
+
+### 修复 · 桌面端 Plan 模式隔离读取、多 ACP 成员 MCP 桥冲突与自动归档乒乓
+
+- **修复 DSH 桌面端父会话 Plan 模式永久误判**：DSH 桌面端（`@deepseek-ai/dsh-web-app`）将 `@deepseek-ai/dsh-plan-mode` 移入各 Agent Preset 的 `isolate: { planMode: true }` 子组，导致宿主 `ctx.get('planMode')` 恒为 `undefined`，原 `readCallerPlanMode` 因而把所有普通会话误判为 Plan 模式并拒绝拉起 `agy_mode: "accept-edits"` 成员。现改为在 `planMode` 服务缺失时回退读取宿主平面 `ctx.sessionProjections.snapshot(session, ['plan']).values.plan`（同步、无弃用警告），同时保持 `planMode` 抛错与 `sessionProjections` 缺失/异常形态的严格 fail-closed；`interpretPlanModeState` 同步加固布尔字段脏值校验。
+- **修复共享 `agy acp` 进程下多成员 `dsh_swarm_bridge` 同名碰撞被拒**：实证确认多 ACP 成员在共享 `agy acp` 进程内同传固定名 `dsh_swarm_bridge`（不同 `--auth-file`）会触发 `agy acp` 改名追加 `_<8hex>` 后缀（如 `mcp_dsh_swarm_bridge_18461a6e_post_message`），从而被精确白名单拒放并报 `Denied by read-only sandbox (other)`。现改为通过 `makeSwarmBridgeServerName` 按成员强随机 UUID 派生稳定的成员专属服务名 `dsh_swarm_bridge_<8hex>`（跨成员/跨集群/kill 重建绝不碰撞，同成员续聊保持 `mcpSignature` 稳定不泄漏子进程），并由 `createSwarmBridgeToolMatcher(serverName)` 闭包严格只放行本成员专属桥的 `read_board` / `post_message`（直连名与 `call_mcp_tool` 包装名，原 `isSwarmBridgeToolName` 导出保持向后兼容）；`buildAgyWorkerPromptEnvelope` 同步透传本成员专属服务名。
+- **修复双 ACP 成员 `[自动归档]` 乒乓死循环与支持显式静默休眠**：
+  - 新增 `isAgySilentNoopOutput`：当 ACP 成员被误唤醒且经核对无需回复时，仅输出 `[noop]` 或 `[休眠]` 即可直接静默回 `waiting`，不发帖、不报错、不触发自动归档；同步在 `buildAgyWorkerPromptEnvelope` 首轮与续聊提示词补充说明。
+  - 新增 `isAutoArchivedMessage` 与 `_isTriggeredOnlyByAutoArchive` 断环守卫：若本轮唤醒成员的触发消息全部本身就是 `[自动归档]` 帖，且本轮亦未调用 `post_message`，则静默留档（不自动补 `@收件人`、不触发 `_dispatchPostWakes`），从协议层阻断双 ACP 成员互相反复唤醒。
+
 ## [0.3.0] - 2026-12-01
 
 ### 新增 · 轻量、零耦合的可选 `agy-acp` 队友后端

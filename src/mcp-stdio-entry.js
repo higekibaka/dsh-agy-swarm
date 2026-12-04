@@ -23,7 +23,7 @@ const process = require('node:process');
 const { Buffer } = require('node:buffer');
 
 const SERVER_NAME = 'dsh_swarm_bridge';
-const SERVER_VERSION = '0.3.0';
+const SERVER_VERSION = '0.3.1';
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 const HTTP_TIMEOUT_MS = 60 * 1000;

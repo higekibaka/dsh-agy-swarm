@@ -29,6 +29,7 @@ const swarm = require('../index.js');
 const clientMod = require('../client.js');
 const protocol = require('../src/protocol.js');
 const { BoardStore } = require('../src/board-store.js');
+const prompts = require('../src/prompts.js');
 const { SwarmMcpBridgeServer, MAX_POSTS_PER_TURN } = require('../src/mcp-bridge-server.js');
 const mcpStdio = require('../src/mcp-stdio-entry.js');
 
@@ -197,6 +198,8 @@ function createSwarmHarness({
   sandboxMode = 'workspace-write',
   includeSandboxPolicy = true,
   planMode = false,
+  includePlanModeService = true,
+  sessionProjections = null,
   coordinatorRoute = { provider: 'vendor', model: 'model-a' },
   llmProviders = ['vendor'],
   config = {},
@@ -274,11 +277,16 @@ function createSwarmHarness({
           },
         }
       : {}),
-    planMode: {
-      get() {
-        return { active: state.planMode };
-      },
-    },
+    ...(includePlanModeService
+      ? {
+          planMode: {
+            get() {
+              return { active: state.planMode };
+            },
+          },
+        }
+      : {}),
+    ...(sessionProjections ? { sessionProjections } : {}),
     ...(agyAcp ? { agyAcp } : {}),
     get(name) {
       return this[name];
@@ -844,6 +852,7 @@ test('5. mcp-stdio-entry.js：server/discover 返回 -32601、initialize/tools/l
 
 test('6. 端到端门铃唤醒：严格 mcpServers schema、autoApproveToolNames、四种结局与会话续聊', async () => {
   const seenAuthFiles = [];
+  const seenServerNames = [];
   let turnIndex = 0;
 
   const agyAcp = new ContractAgyAcpStub({
@@ -853,17 +862,28 @@ test('6. 端到端门铃唤醒：严格 mcpServers schema、autoApproveToolNames
       assert.equal(Array.isArray(opts.mcpServers), true);
       assert.equal(opts.mcpServers.length, 1);
       const srv = opts.mcpServers[0];
-      assert.equal(srv.name, 'dsh_swarm_bridge');
+      assert.match(srv.name, /^dsh_swarm_bridge_[0-9a-f]{8}$/, '每个外部 ACP 成员必须使用专属随机/哈希后缀桥服务名');
+      seenServerNames.push(srv.name);
+      if (turnIndex >= 2) {
+        assert.equal(srv.name, seenServerNames[0], '同一成员跨轮续聊必须保持同一 MCP 桥服务名，避免残留旧子进程');
+      }
+      assert.ok(opts.prompt.includes(srv.name), '提示词必须指引成员使用本轮专属 MCP 桥服务名');
       assert.equal(Object.prototype.hasOwnProperty.call(srv, 'type'), false, 'mcpServers 不得含 type:"stdio"');
       assert.equal(Array.isArray(srv.env), true, 'env 必须是键值对象数组');
       const authEnv = srv.env.find((item) => item.name === 'DSH_SWARM_BRIDGE_AUTH_FILE');
       assert.ok(authEnv && typeof authEnv.value === 'string' && fs.existsSync(authEnv.value));
       seenAuthFiles.push(authEnv.value);
 
-      // 校验 autoApproveToolNames 精确放行 mcp_dsh_swarm_bridge_*，绝不误放行其他工具
+      // 校验 autoApproveToolNames 仅放行本轮签发的 srv.name 对应工具，拒绝裸默认名与其他后缀
       assert.equal(typeof opts.autoApproveToolNames, 'function');
-      assert.equal(opts.autoApproveToolNames('mcp_dsh_swarm_bridge_read_board'), true);
-      assert.equal(opts.autoApproveToolNames('mcp_dsh_swarm_bridge_post_message'), true);
+      assert.equal(opts.autoApproveToolNames(`mcp_${srv.name}_read_board`), true);
+      assert.equal(opts.autoApproveToolNames(`mcp_${srv.name}_post_message`), true);
+      assert.equal(
+        opts.autoApproveToolNames('call_mcp_tool', { args: { ServerName: srv.name, ToolName: 'post_message' } }),
+        true
+      );
+      assert.equal(opts.autoApproveToolNames('mcp_dsh_swarm_bridge_read_board'), false, '不得放行未绑定本轮服务名的裸默认名');
+      assert.equal(opts.autoApproveToolNames(`mcp_${srv.name}_18461a6e_read_board`), false, '不得放行追加伪造后缀的工具名');
       assert.equal(opts.autoApproveToolNames('run_command'), false);
       assert.equal(opts.autoApproveToolNames('mcp_other_server_tool'), false);
 
@@ -2073,4 +2093,549 @@ test('13. 任务 2：isSwarmBridgeToolName 窄授权矩阵与 readCallerPlanMode
     true,
     '无法判定时仍必须 fail-closed'
   );
+});
+
+/* ------------------------------------------------------------------ */
+/* 14. Bug 1 回归：sessionProjections 回退矩阵与桌面端隔离 planMode 场景  */
+/* ------------------------------------------------------------------ */
+
+test('14. Bug 1：planMode 缺失时回退 sessionProjections 完整矩阵与 fail-closed 边界', async () => {
+  const session = { id: 'sess-desktop-1' };
+
+  // (A) 宿主平面 ctx.sessionProjections.snapshot(session, ['plan']) 正常判定矩阵
+  const recordedCalls = [];
+  const makeCtxProj = (planValue) => ({
+    get(name) {
+      if (name === 'planMode') return undefined;
+      if (name === 'sessionProjections') {
+        return {
+          snapshot(s, keys) {
+            recordedCalls.push({ s, keys });
+            return { asOfSeq: 7, values: { plan: planValue } };
+          },
+        };
+      }
+      return undefined;
+    },
+  });
+
+  assert.equal(
+    swarm.readCallerPlanMode(makeCtxProj({ active: false, pending: false }), { session }),
+    false,
+    'values.plan = { active: false, pending: false } 必须判非 Plan'
+  );
+  assert.equal(recordedCalls.length, 1);
+  assert.equal(recordedCalls[0].s, session);
+  assert.deepEqual(recordedCalls[0].keys, ['plan']);
+
+  assert.equal(
+    swarm.readCallerPlanMode(makeCtxProj({ active: true, pending: false }), { session }),
+    true,
+    'active: true 必须判 Plan'
+  );
+  assert.equal(
+    swarm.readCallerPlanMode(makeCtxProj({ active: false, pending: true }), { session }),
+    true,
+    'pending: true 必须判 Plan'
+  );
+  assert.equal(
+    swarm.readCallerPlanMode(makeCtxProj({ active: true, pending: true }), { session }),
+    true,
+    'active & pending 均为 true 必须判 Plan'
+  );
+
+  // (B) 优先级：agent.ctx.sessionProjections 优先于 ctx.sessionProjections；直接属性与 get() 均支持
+  let hostProjCalled = false;
+  const agentWithProj = {
+    session,
+    ctx: {
+      get(name) {
+        if (name === 'planMode') return undefined;
+        if (name === 'sessionProjections') {
+          return {
+            snapshot: () => ({ asOfSeq: 9, values: { plan: { active: false, pending: false } } }),
+          };
+        }
+        return undefined;
+      },
+    },
+  };
+  const hostCtxWithTrueProj = {
+    sessionProjections: {
+      snapshot() {
+        hostProjCalled = true;
+        return { asOfSeq: 9, values: { plan: { active: true, pending: false } } };
+      },
+    },
+  };
+  assert.equal(
+    swarm.readCallerPlanMode(hostCtxWithTrueProj, agentWithProj),
+    false,
+    '应优先读取 agent.ctx.sessionProjections'
+  );
+  assert.equal(hostProjCalled, false);
+
+  // 直接属性形式（无 get 方法）回退到 ctx.sessionProjections
+  assert.equal(
+    swarm.readCallerPlanMode(
+      {
+        sessionProjections: {
+          snapshot: () => ({ asOfSeq: 1, values: { plan: { active: false, pending: false } } }),
+        },
+      },
+      { session, ctx: {} }
+    ),
+    false,
+    '支持直接属性形式的 ctx.sessionProjections'
+  );
+
+  // (C) planMode 服务存在时优先以 planMode 为准，即使 planMode 异常也绝不回退覆盖
+  assert.equal(
+    swarm.readCallerPlanMode(
+      {
+        planMode: { get: () => ({ active: true }) },
+        sessionProjections: {
+          snapshot: () => ({ asOfSeq: 1, values: { plan: { active: false, pending: false } } }),
+        },
+      },
+      { session }
+    ),
+    true,
+    'planMode 存在且为 true 时不得被 sessionProjections 覆盖'
+  );
+  assert.equal(
+    swarm.readCallerPlanMode(
+      {
+        planMode: { get() { throw new Error('planMode broken'); } },
+        sessionProjections: {
+          snapshot: () => ({ asOfSeq: 1, values: { plan: { active: false, pending: false } } }),
+        },
+      },
+      { session }
+    ),
+    true,
+    'planMode 存在但抛错时必须 fail-closed，绝不跳过回退'
+  );
+
+  // (D) 严格 fail-closed 边界矩阵
+  let snapCalledWithoutSession = false;
+  assert.equal(
+    swarm.readCallerPlanMode(
+      {
+        sessionProjections: {
+          snapshot() {
+            snapCalledWithoutSession = true;
+            return { asOfSeq: 1, values: { plan: { active: false, pending: false } } };
+          },
+        },
+      },
+      {}
+    ),
+    true,
+    'agent.session 缺失时必须 fail-closed 返回 true'
+  );
+  assert.equal(snapCalledWithoutSession, false);
+
+  const failClosedCases = [
+    ['sessionProjections 缺失', {}, { session }],
+    [
+      'agent.ctx.get("sessionProjections") 抛错',
+      { sessionProjections: { snapshot: () => ({ values: { plan: { active: false, pending: false } } }) } },
+      {
+        session,
+        ctx: {
+          get(name) {
+            if (name === 'sessionProjections') throw new Error('proj get boom');
+            return undefined;
+          },
+        },
+      },
+    ],
+    [
+      'ctx.get("sessionProjections") 抛错',
+      {
+        get(name) {
+          if (name === 'sessionProjections') throw new Error('ctx proj boom');
+          return undefined;
+        },
+      },
+      { session },
+    ],
+    ['sessionProjections 缺少 snapshot 方法', { sessionProjections: {} }, { session }],
+    [
+      'snapshot 抛错',
+      { sessionProjections: { snapshot() { throw new Error('snapshot boom'); } } },
+      { session },
+    ],
+    ['snapshot 返回 null', { sessionProjections: { snapshot: () => null } }, { session }],
+    ['snapshot 缺少 values', { sessionProjections: { snapshot: () => ({ asOfSeq: 1 }) } }, { session }],
+    ['values.plan 缺失', { sessionProjections: { snapshot: () => ({ asOfSeq: 1, values: {} }) } }, { session }],
+    ['values.plan 为 null', { sessionProjections: { snapshot: () => ({ asOfSeq: 1, values: { plan: null } }) } }, { session }],
+    ['values.plan 为空对象', { sessionProjections: { snapshot: () => ({ asOfSeq: 1, values: { plan: {} } }) } }, { session }],
+    [
+      'values.plan 字段形态异常（非布尔 pending）',
+      { sessionProjections: { snapshot: () => ({ asOfSeq: 1, values: { plan: { active: false, pending: 'no' } } }) } },
+      { session },
+    ],
+    [
+      'values.plan 为 Promise（误写成异步）',
+      { sessionProjections: { snapshot: () => ({ asOfSeq: 1, values: { plan: Promise.resolve({ active: false }) } }) } },
+      { session },
+    ],
+    [
+      'plan 仅在 values 原型链上（非自有属性）',
+      {
+        sessionProjections: {
+          snapshot: () => ({ asOfSeq: 1, values: Object.create({ plan: { active: false, pending: false } }) }),
+        },
+      },
+      { session },
+    ],
+    ['planMode 返回非对象原始值', { planMode: 'invalid' }, { session }],
+  ];
+  for (const [label, testCtx, testAgent] of failClosedCases) {
+    assert.equal(swarm.readCallerPlanMode(testCtx, testAgent), true, `fail-closed 边界失败：${label}`);
+  }
+
+  // (E) 端到端桌面场景：无宿主 planMode，仅挂 sessionProjections
+  const projState = { active: false, pending: false };
+  const agyAcp = new ContractAgyAcpStub();
+  const h = createSwarmHarness({
+    agyAcp,
+    sandboxMode: 'workspace-write',
+    includePlanModeService: false,
+    sessionProjections: {
+      snapshot(s, keys) {
+        assert.equal(s, h.coordAgent.session);
+        assert.deepEqual(keys, ['plan']);
+        return { asOfSeq: 10, values: { plan: { ...projState } } };
+      },
+    },
+  });
+  try {
+    const added = await h.controller.executeSwarmTool(
+      { action: 'add', name: 'desktop-dev', brief: 'edit code', model: 'agy-acp/stub-alpha-high', agy_mode: 'accept-edits' },
+      h.execCoord
+    );
+    assert.equal(added.added[0].agy_mode, 'accept-edits', '桌面端非 Plan 会话必须允许 accept-edits');
+    await waitFor(() => agyAcp.turnCalls.length >= 1);
+    assert.equal(agyAcp.turnCalls[0].mode, 'accept-edits');
+    assert.equal(agyAcp.turnCalls[0].accessMode, 'workspace-write');
+
+    const store = h.controller.stores.getOrLoadStore('coord-1');
+    await waitFor(() => store.getMember('desktop-dev').state !== 'working');
+
+    // 父会话切换为 pending Plan 后，下轮必须实时夹逼到 plan + read-only
+    projState.pending = true;
+    await h.controller.executePostMessageTool({ text: '@desktop-dev 下一轮复核' }, h.execCoord);
+    await waitFor(() => agyAcp.turnCalls.length >= 2);
+    assert.equal(agyAcp.turnCalls[1].mode, 'plan', 'sessionProjections 报告 pending:true 时必须实时夹逼为 plan');
+    assert.equal(agyAcp.turnCalls[1].accessMode, 'read-only');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 15. Bug 2 回归：唯一桥服务名、闭包白名单工厂与并发成员隔离             */
+/* ------------------------------------------------------------------ */
+
+test('15. Bug 2：makeSwarmBridgeServerName、createSwarmBridgeToolMatcher 与并发多 ACP 成员桥隔离', async () => {
+  // (A) 服务名生成：唯一性、稳定性与无参数随机兜底
+  const baseArgs = {
+    coordinatorSessionId: 'coord-1',
+    memberSessionId: 'agy-uuid-a',
+    memberName: 'reviewer-a',
+    nodePath: '/usr/bin/node',
+    authFilePath: '/tmp/tokens/reviewer-a.json',
+  };
+  const nameA1 = swarm.makeSwarmBridgeServerName(baseArgs);
+  const nameA2 = swarm.makeSwarmBridgeServerName(baseArgs);
+  const nameB = swarm.makeSwarmBridgeServerName({ ...baseArgs, memberSessionId: 'agy-uuid-b', memberName: 'reviewer-b', authFilePath: '/tmp/tokens/reviewer-b.json' });
+  const nameReborn = swarm.makeSwarmBridgeServerName({ ...baseArgs, memberSessionId: 'agy-uuid-a-reborn' });
+  const nameDiffNode = swarm.makeSwarmBridgeServerName({ ...baseArgs, nodePath: '/opt/node24/bin/node' });
+  const nameRand = swarm.makeSwarmBridgeServerName();
+
+  for (const n of [nameA1, nameB, nameReborn, nameDiffNode, nameRand]) {
+    assert.match(n, /^dsh_swarm_bridge_[0-9a-f]{8}$/, `桥服务名格式必须为 dsh_swarm_bridge_<8hex>：${n}`);
+  }
+  assert.equal(nameA1, nameA2, '同一成员同配置必须稳定派生同一服务名，避免 resume 残留子进程');
+  assert.notEqual(nameA1, nameB, '不同成员必须获得不同服务名');
+  assert.notEqual(nameA1, nameReborn, 'kill 后重建的同名成员必须获得不同服务名');
+  assert.notEqual(nameA1, nameDiffNode, 'nodePath 变更时必须派生不同服务名避免同进程碰撞');
+
+  // (B) createSwarmBridgeToolMatcher 闭包白名单与伪造后缀拒绝矩阵
+  const matchA = swarm.createSwarmBridgeToolMatcher(nameA1);
+  const wrap = (args, rawInput) => ({ name: 'call_mcp_tool', kind: 'execute', args, rawInput });
+
+  assert.equal(matchA(`mcp_${nameA1}_read_board`), true);
+  assert.equal(matchA(`mcp_${nameA1}_post_message`), true);
+  assert.equal(matchA('call_mcp_tool', wrap({ ServerName: nameA1, ToolName: 'read_board' })), true);
+  assert.equal(matchA('call_mcp_tool', wrap({ serverName: nameA1, toolName: 'post_message' })), true);
+  assert.equal(
+    matchA('call_mcp_tool', wrap(undefined, JSON.stringify({ server_name: nameA1, tool_name: 'read_board' }))),
+    true
+  );
+
+  // 严格拒绝：裸固定名、其他成员服务名、额外追加 8 位哈希后缀、近似名、非法包装参数
+  const rejectedDirect = [
+    'mcp_dsh_swarm_bridge_read_board',
+    'mcp_dsh_swarm_bridge_post_message',
+    `mcp_${nameB}_read_board`,
+    `mcp_${nameB}_post_message`,
+    `mcp_${nameA1}_18461a6e_read_board`,
+    `mcp_${nameA1}_18461a6e_post_message`,
+    `mcp_${nameA1}_evil`,
+    `mcp_${nameA1.toUpperCase()}_read_board`,
+    'mcp_other_server_read_board',
+    'read_board',
+    '',
+  ];
+  for (const bad of rejectedDirect) {
+    assert.equal(matchA(bad), false, `闭包白名单必须拒绝非本轮签发的直连名：${bad}`);
+  }
+  assert.equal(matchA('call_mcp_tool', wrap({ ServerName: 'dsh_swarm_bridge', ToolName: 'read_board' })), false);
+  assert.equal(matchA('call_mcp_tool', wrap({ ServerName: nameB, ToolName: 'post_message' })), false);
+  assert.equal(matchA('call_mcp_tool', wrap({ ServerName: `${nameA1}_18461a6e`, ToolName: 'read_board' })), false);
+  assert.equal(matchA('call_mcp_tool', wrap({ ServerName: nameA1, ToolName: 'delete_board' })), false);
+  assert.equal(
+    matchA(
+      'call_mcp_tool',
+      wrap({ ServerName: nameA1, ToolName: 'read_board' }, JSON.stringify({ ServerName: nameB, ToolName: 'read_board' }))
+    ),
+    false,
+    'args 与 rawInput 服务名冲突必须拒绝'
+  );
+  assert.equal(matchA('call_mcp_tool', wrap('  ', JSON.stringify({ ServerName: nameA1, ToolName: 'read_board' }))), false);
+
+  // 非法 serverName 构造的 matcher 必须恒返回 false（fail-closed）
+  for (const invalidServer of ['', null, undefined, 42, 'dsh_swarm_bridge*', 'dsh_swarm_bridge evil', '-bad']) {
+    const denyAll = swarm.createSwarmBridgeToolMatcher(invalidServer);
+    assert.equal(denyAll('mcp_dsh_swarm_bridge_read_board'), false);
+    assert.equal(denyAll(`mcp_${String(invalidServer)}_read_board`), false);
+    assert.equal(denyAll('call_mcp_tool', wrap({ ServerName: String(invalidServer), ToolName: 'read_board' })), false);
+  }
+
+  // (C) buildAgyWorkerPromptEnvelope 默认兼容与传入实际 mcpServerName
+  const defaultEnv = prompts.buildAgyWorkerPromptEnvelope({
+    member: { name: 'w1', agyMode: 'plan' },
+    body: 'check',
+    isInitial: true,
+  });
+  assert.ok(defaultEnv.includes('dsh_swarm_bridge'), '未传 mcpServerName 时默认保留 dsh_swarm_bridge');
+  const customInitEnv = prompts.buildAgyWorkerPromptEnvelope({
+    member: { name: 'w1', agyMode: 'plan' },
+    body: 'check',
+    isInitial: true,
+    mcpServerName: nameA1,
+  });
+  assert.ok(customInitEnv.includes(nameA1));
+  assert.ok(customInitEnv.includes(`mcp_${nameA1}_read_board`));
+  assert.ok(customInitEnv.includes(`mcp_${nameA1}_post_message`));
+  const customNextEnv = prompts.buildAgyWorkerPromptEnvelope({
+    member: { name: 'w1', agyMode: 'plan' },
+    body: 'next',
+    isInitial: false,
+    mcpServerName: nameA1,
+  });
+  assert.ok(customNextEnv.includes(nameA1));
+
+  // (D) 端到端并发双 ACP 成员：各自签发互不冲突的唯一服务名且白名单严格互不放行
+  const capturedTurns = new Map();
+  let releaseBoth = null;
+  const barrier = new Promise((resolve) => {
+    releaseBoth = resolve;
+  });
+  const agyAcp = new ContractAgyAcpStub({
+    turnHandler: async (opts) => {
+      capturedTurns.set(opts.workerKey, opts);
+      if (capturedTurns.size >= 2) releaseBoth?.();
+      await barrier;
+      return {
+        ok: true,
+        status: 'completed',
+        acpSessionId: `acp-${opts.workerKey}`,
+        text: `done ${opts.workerKey}`,
+        thinking: '',
+        stopReason: 'end_turn',
+        deniedActions: [],
+        toolCount: 0,
+        turnUsageSummary: null,
+      };
+    },
+  });
+  const h = createSwarmHarness({ agyAcp });
+  try {
+    await h.controller.executeSwarmTool(
+      { action: 'add', name: 'acp-alpha', brief: 'audit a', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      h.execCoord
+    );
+    await h.controller.executeSwarmTool(
+      { action: 'add', name: 'acp-beta', brief: 'audit b', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      h.execCoord
+    );
+    await waitFor(() => capturedTurns.size === 2);
+    const [turn1, turn2] = [...capturedTurns.values()];
+    const srv1 = turn1.mcpServers[0].name;
+    const srv2 = turn2.mcpServers[0].name;
+
+    assert.match(srv1, /^dsh_swarm_bridge_[0-9a-f]{8}$/);
+    assert.match(srv2, /^dsh_swarm_bridge_[0-9a-f]{8}$/);
+    assert.notEqual(srv1, srv2, '并发 ACP 成员必须分配互不相同的 MCP 桥服务名');
+
+    assert.ok(turn1.prompt.includes(srv1) && !turn1.prompt.includes(srv2));
+    assert.ok(turn2.prompt.includes(srv2) && !turn2.prompt.includes(srv1));
+
+    // 互相隔离：每个成员只能放行自己的桥，绝不能放行同伴的桥或裸固定名
+    assert.equal(turn1.autoApproveToolNames(`mcp_${srv1}_post_message`), true);
+    assert.equal(turn1.autoApproveToolNames(`mcp_${srv2}_post_message`), false, '成员 1 不得放行成员 2 的桥工具');
+    assert.equal(turn1.autoApproveToolNames('mcp_dsh_swarm_bridge_post_message'), false);
+
+    assert.equal(turn2.autoApproveToolNames(`mcp_${srv2}_post_message`), true);
+    assert.equal(turn2.autoApproveToolNames(`mcp_${srv1}_post_message`), false, '成员 2 不得放行成员 1 的桥工具');
+    assert.equal(turn2.autoApproveToolNames('mcp_dsh_swarm_bridge_post_message'), false);
+  } finally {
+    releaseBoth?.();
+    await h.cleanup();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 16. 冒烟缺陷回归：显式 [noop] 静默休眠 + 自动归档乒乓断环             */
+/* ------------------------------------------------------------------ */
+
+test('16. 显式 [noop] 静默休眠与 [自动归档] 乒乓断环回归', async () => {
+  // (A) 纯函数单元测试：isAgySilentNoopOutput 与 isAutoArchivedMessage
+  assert.equal(swarm.isAgySilentNoopOutput('[noop]'), true);
+  assert.equal(swarm.isAgySilentNoopOutput('  [NOOP]\n'), true);
+  assert.equal(swarm.isAgySilentNoopOutput('[休眠]'), true);
+  assert.equal(swarm.isAgySilentNoopOutput('[noop] 顺便说一句'), false, '带多余正文不得当静默标记吞掉');
+  assert.equal(swarm.isAgySilentNoopOutput(''), false);
+
+  assert.equal(swarm.isAutoArchivedMessage({ text: `${swarm.AGY_AUTO_ARCHIVE_TAG}\nhello` }), true);
+  assert.equal(swarm.isAutoArchivedMessage({ text: `@writer ${swarm.AGY_AUTO_ARCHIVE_TAG}\n\n继续休眠` }), true);
+  assert.equal(
+    swarm.isAutoArchivedMessage({ text: `@writer 正文里讨论了 ${swarm.AGY_AUTO_ARCHIVE_TAG} 机制` }),
+    false,
+    '正文引用自动归档标签的真实业务帖不得误判为自动归档帖'
+  );
+
+  // (B) 端到端 1：成员输出 `[noop]` 直接回 waiting，不发帖、不报错、不唤醒同伴
+  let noopTurns = 0;
+  const agyNoop = new ContractAgyAcpStub({
+    turnHandler: async () => {
+      noopTurns += 1;
+      return {
+        ok: true,
+        status: 'completed',
+        acpSessionId: 'acp-noop-1',
+        text: noopTurns === 1 ? '  [noop]  ' : '[休眠]',
+        thinking: '',
+        stopReason: 'end_turn',
+        deniedActions: [],
+        toolCount: 0,
+        turnUsageSummary: null,
+      };
+    },
+  });
+  const hNoop = createSwarmHarness({ agyAcp: agyNoop });
+  try {
+    await hNoop.controller.executeSwarmTool(
+      { action: 'add', name: 'quiet-peer', brief: 'just checking', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      hNoop.execCoord
+    );
+    const store = hNoop.controller.stores.getOrLoadStore(hNoop.coordAgent.id);
+    await waitFor(() => store.getMember('quiet-peer')?.state === 'waiting');
+    assert.equal(noopTurns, 1);
+    assert.equal(store.getMember('quiet-peer').lastError, '');
+    const postsAfter1 = store.readBoard({ since: 0 }).messages.filter((m) => m.agent === 'quiet-peer');
+    assert.equal(postsAfter1.length, 0, '[noop] 不得自动归档发帖');
+
+    // 再次唤醒输出 `[休眠]` 同样静默休眠
+    await hNoop.controller.executePostMessageTool({ text: '@quiet-peer ping' }, hNoop.execCoord);
+    await waitFor(() => noopTurns === 2 && store.getMember('quiet-peer')?.state === 'waiting');
+    const postsAfter2 = store.readBoard({ since: 0 }).messages.filter((m) => m.agent === 'quiet-peer');
+    assert.equal(postsAfter2.length, 0, '[休眠] 同样不得自动归档发帖');
+  } finally {
+    await hNoop.cleanup();
+  }
+
+  // (C) 端到端 2：双 ACP 成员自动归档乒乓断环（peer-a 漏调 post_message -> 归档唤醒 peer-b -> peer-b 也漏调 -> 静默归档且彻底停环）
+  const turnCounts = { 'peer-a': 0, 'peer-b': 0 };
+  const agyPingPong = new ContractAgyAcpStub({
+    turnHandler: async (opts) => {
+      const who = opts.workerKey.startsWith('peer-a-') ? 'peer-a' : 'peer-b';
+      turnCounts[who] += 1;
+      if (who === 'peer-a' && turnCounts[who] === 1) {
+        // 首轮正常调用 post_message 唤醒 peer-b，模拟业务帖
+        const authFile = opts.mcpServers[0].env.find((e) => e.name === 'DSH_SWARM_BRIDGE_AUTH_FILE').value;
+        const auth = JSON.parse(fs.readFileSync(authFile, 'utf8'));
+        const res = await httpPostJson({
+          url: auth.url,
+          token: auth.token,
+          body: { tool: 'post_message', arguments: { text: '@peer-b 请复核' } },
+        });
+        assert.equal(res.status, 200);
+        return {
+          ok: true,
+          status: 'completed',
+          acpSessionId: 'acp-pa',
+          text: '',
+          thinking: '',
+          stopReason: 'end_turn',
+          deniedActions: [],
+          toolCount: 1,
+          turnUsageSummary: null,
+        };
+      }
+      // 其余轮次故意漏调 post_message 并输出带/不带 @ 的纯文本，验证乒乓在 1 跳内终止
+      return {
+        ok: true,
+        status: 'completed',
+        acpSessionId: who === 'peer-a' ? 'acp-pa' : 'acp-pb',
+        text: who === 'peer-b' ? '无需操作，继续休眠' : '收到 @peer-b，我也继续休眠',
+        thinking: '',
+        stopReason: 'end_turn',
+        deniedActions: [],
+        toolCount: 0,
+        turnUsageSummary: null,
+      };
+    },
+  });
+  const hLoop = createSwarmHarness({ agyAcp: agyPingPong });
+  try {
+    await hLoop.controller.executeSwarmTool(
+      { action: 'add', name: 'peer-b', brief: '待命', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      hLoop.execCoord
+    );
+    const store = hLoop.controller.stores.getOrLoadStore(hLoop.coordAgent.id);
+    await waitFor(() => turnCounts['peer-b'] === 1 && store.getMember('peer-b')?.state === 'waiting');
+
+    // 拉起 peer-a：发真实帖 @peer-b -> peer-b 漏调 post_message 归档（补 @peer-a 并唤醒 peer-a）
+    // -> peer-a 仅被自动归档帖触发且也漏调 post_message -> 静默归档、不补 @peer-b、不唤醒 peer-b！
+    await hLoop.controller.executeSwarmTool(
+      { action: 'add', name: 'peer-a', brief: '开始', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      hLoop.execCoord
+    );
+    await waitFor(
+      () =>
+        turnCounts['peer-a'] >= 2 &&
+        store.getMember('peer-a')?.state === 'waiting' &&
+        store.getMember('peer-b')?.state === 'waiting'
+    );
+    // 稍等片刻确认不会继续乒乓
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(turnCounts['peer-a'], 2, 'peer-a 最多只被 peer-b 的首次归档唤醒一次');
+    assert.equal(turnCounts['peer-b'], 2, 'peer-a 的二次自动归档绝不得再唤醒 peer-b 形成死循环');
+
+    const msgs = store.readBoard({ since: 0 }).messages;
+    const lastPeerAArchive = [...msgs].reverse().find((m) => m.agent === 'peer-a' && m.text.includes(swarm.AGY_AUTO_ARCHIVE_TAG));
+    assert.ok(lastPeerAArchive, 'peer-a 的二次纯文本仍应作为静默审计记录留档');
+    assert.ok(
+      lastPeerAArchive.text.startsWith(swarm.AGY_AUTO_ARCHIVE_TAG),
+      '断环静默归档不得自动在开头补 @peer-b'
+    );
+  } finally {
+    await hLoop.cleanup();
+  }
 });

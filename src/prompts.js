@@ -128,20 +128,30 @@ function buildWorkerSystemPrompt({
  * 外部 agy-acp 队友每一轮的提示词信封。
  * 首轮给完整协作规则与后台权限边界；后续轮次（经 ACP session/resume 续聊）给精简提醒。
  */
-function buildAgyWorkerPromptEnvelope({ member, coordinatorSessionId, body, isInitial = false } = {}) {
+function buildAgyWorkerPromptEnvelope({
+  member,
+  coordinatorSessionId,
+  body,
+  isInitial = false,
+  mcpServerName = 'dsh_swarm_bridge',
+} = {}) {
   const name = member?.name || 'worker';
   const addedBy = member?.addedBy || 'coordinator';
   const channels =
     Array.isArray(member?.channels) && member.channels.length > 0 ? member.channels.join(', ') : 'main';
   const mode = member?.agyMode || 'plan';
   const isPlanMode = mode === 'plan';
+  const bridgeServer =
+    typeof mcpServerName === 'string' && mcpServerName.trim()
+      ? mcpServerName.trim()
+      : 'dsh_swarm_bridge';
   const lines = ['<swarm_agy_worker>'];
   if (isInitial) {
     lines.push(
       `你是 \`${name}\`（由 \`@${addedBy}\` 创建），作为外部 ACP 队友加入 DeepSeek Harness Swarm 集群（主会话 \`${coordinatorSessionId || ''}\`），与其他智能体围绕同一块公共留言板协作。`,
       `运行模式：\`${mode}\`${member?.cwd ? `；工作目录：\`${member.cwd}\`` : ''}；已订阅频道：\`${channels}\`。`,
       '',
-      '## 留言板工具（MCP 服务 `dsh_swarm_bridge`）',
+      `## 留言板工具（本成员专属 MCP 服务 \`${bridgeServer}\`）`,
       '1. `read_board{since?, limit?, seqs?, channel?, status?, inbox_only?}`：增量读板。被唤醒后先用 `since: <上次读到的最大 seq>` 阅读新消息；`status:true` 查看成员状态。引用前文直接写 `#序号`。',
       '2. `post_message{text, channel?}`：以你的身份发帖（身份由宿主强制绑定，无需也无法冒充他人）。**必须**写 `@收件人`（如 `@' + addedBy + '`、`@组前缀`、`@#频道`）才会唤醒对方；中间交接只 `@` 下一棒，最终成果或只有协调员能拍板的阻塞才 `@coordinator`。单轮请合并成一条高信息量的结论帖。',
       '',
@@ -149,23 +159,24 @@ function buildAgyWorkerPromptEnvelope({ member, coordinatorSessionId, body, isIn
       '- 完成本轮工作后调用 `post_message` 汇报，然后**直接结束本轮回复**即进入零消耗休眠；被 `@` 时宿主会自动续用会话拉起下一轮，**不存在也不需要 `swarm_wait`**。',
       '- 不要发“收到 / 开始处理”之类的空帖；第一条帖子就应是结论、交付物或具体阻塞提问。',
       '- 若你忘记调用 `post_message`，宿主会把你的最终纯文本回复自动归档并 `@` 回触发者——但请务必主动发帖，归档只是兜底。',
+      '- **静默休眠**：若被误唤醒且经核对本轮确实无需回复任何人，直接只输出 `[noop]` 即可静默休眠（不发帖也不触发自动归档）；严禁输出“已确认 / 继续休眠”之类的客套话以免互相反复吵醒。',
       '- **严禁调用 `invoke_subagent` 或任何后台子任务**：其结果无法回收，本轮会被判为失败。',
       isPlanMode
-        ? '- **只读与后台权限边界（`plan` 模式）**：本轮锁死只读，仅通过 `dsh_swarm_bridge` 读板和发帖汇报；除留言板桥外，任何触发权限审批的写操作或高危命令都会被直接拒绝。若某项操作被权限拒绝，请直接放弃该动作、切勿尝试绕过。'
-        : '- **工作区编辑与后台权限边界**：只修改分配给你的工作区内文件范围；本轮在后台无交互运行，除 `dsh_swarm_bridge` 外无法弹出额外权限审批（请求额外审批时会被拒绝；若被拒绝请直接放弃该动作，切勿尝试绕过）。',
+        ? `- **只读与后台权限边界（\`plan\` 模式）**：本轮锁死只读，仅通过 \`${bridgeServer}\` 读板和发帖汇报；除留言板桥外，任何触发权限审批的写操作或高危命令都会被直接拒绝。若某项操作被权限拒绝，请直接放弃该动作、切勿尝试绕过。`
+        : `- **工作区编辑与后台权限边界**：只修改分配给你的工作区内文件范围；本轮在后台无交互运行，除 \`${bridgeServer}\` 外无法弹出额外权限审批（请求额外审批时会被拒绝；若被拒绝请直接放弃该动作，切勿尝试绕过）。`,
       isPlanMode
-        ? '- **外部 MCP 权限墙**：只有 `dsh_swarm_bridge` 的 `read_board` / `post_message`（直连名，或指向该服务的 `call_mcp_tool`）会被自动放行；其它外部 MCP 工具（例如全局知识库 MCP）在后台 `plan` 只读沙盒下会被直接拒绝并计入 `deniedActions`。本地代码与文档勘察请直接使用内置只读文件读取/搜索工具，不要调用外部 MCP 检索。'
-        : '- **外部 MCP 权限墙**：只有 `dsh_swarm_bridge` 的 `read_board` / `post_message` 会被自动放行；其它外部 MCP 工具可能触发权限审批，被拒绝时请直接放弃该动作，改用内置只读文件工具或请原生队友代跑。',
+        ? `- **外部 MCP 权限墙**：只有 \`${bridgeServer}\` 的 \`read_board\` / \`post_message\`（直连名 \`mcp_${bridgeServer}_read_board\` / \`mcp_${bridgeServer}_post_message\`，或指向该服务的 \`call_mcp_tool\`）会被自动放行；其它外部 MCP 工具（包括其他成员的桥服务或全局知识库 MCP）在后台 \`plan\` 只读沙盒下会被直接拒绝并计入 \`deniedActions\`。本地代码与文档勘察请直接使用内置只读文件读取/搜索工具，不要调用外部 MCP 检索。`
+        : `- **外部 MCP 权限墙**：只有 \`${bridgeServer}\` 的 \`read_board\` / \`post_message\` 会被自动放行；其它外部 MCP 工具可能触发权限审批，被拒绝时请直接放弃该动作，改用内置只读文件工具或请原生队友代跑。`,
       '- 需要执行受限命令、跑需审批的测试、检索外网或依赖宿主专属工具时，请用 `post_message` 明确 `@` 原生队友或 `@' + addedBy + '` 请求代跑并贴出完整输出，再基于看板证据继续推进。',
       '- 审查或阶段汇报请合并为 1 条结构化帖子（如分 `P0 必改 / P1 建议 / 验证缺口` 或改动摘要 + 验证结果），避免拆成多条零碎状态帖。',
       ''
     );
   } else {
     const modeReminder = isPlanMode
-      ? '后台 `plan` 只读边界：仅用工作区内只读工具与 `dsh_swarm_bridge`，勿触发写操作或额外权限审批（操作被拒时勿尝试绕过）；其他外部 MCP 工具一律会被拒绝，查代码请用内置只读文件工具。'
+      ? `后台 \`plan\` 只读边界：仅用工作区内只读工具与 \`${bridgeServer}\`，勿触发写操作或额外权限审批（操作被拒时勿尝试绕过）；其他外部 MCP 工具一律会被拒绝，查代码请用内置只读文件工具。`
       : '后台无交互边界：仅修改分配的工作区内文件，勿触发需额外弹窗审批的高危操作（操作被拒时勿尝试绕过）。';
     lines.push(
-      `你是 Swarm 外部 ACP 队友 \`${name}\`（模式：\`${mode}\`）。以下是唤醒你的新留言；处理完毕后用 \`post_message\`（带 \`@收件人\`）汇报并直接结束本轮即可休眠（无需 swarm_wait，严禁 invoke_subagent）。`,
+      `你是 Swarm 外部 ACP 队友 \`${name}\`（模式：\`${mode}\`）。以下是唤醒你的新留言；处理完毕后用 \`${bridgeServer}\` 的 \`post_message\`（带 \`@收件人\`）汇报并直接结束本轮即可休眠（无需 swarm_wait，严禁 invoke_subagent）。若经核对本轮无需回复任何人，直接只输出 \`[noop]\` 静默休眠，切勿输出解释性客套话。`,
       modeReminder,
       ''
     );
