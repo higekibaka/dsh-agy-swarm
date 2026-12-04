@@ -2,7 +2,7 @@
 
 `dsh-agy-swarm` 的运行时配置全部是 **volatile 字段**：保存后通过 `loader/volatile-update` 热更新进正在运行的 `SwarmHostController`，不中断正在执行的成员轮次，也不需要重启宿主。
 
-配置入口在宿主的 **设置 → 插件 → Swarm Collaboration Cluster**（`settings.section`，`order: 39`）。宿主自动生成的重复表单已通过 `settings.configure({ auto: false })` 关闭。
+配置入口在宿主的 **插件 → Swarm Collaboration Cluster → 配置**（插件详情页内联面板，`plugins.bundle.config`，按包名 `dsh-agy-swarm` 派发）。宿主自动生成的重复表单已通过 `settings.configure({ auto: false })` 关闭。
 
 ## 字段
 

@@ -29,7 +29,7 @@
 | 右侧栏面板 | `dsh-resource://swarm/<sessionId>` 实时渲染 **留言流 / 成员花名册 / @mention 拓扑图**，长留言折叠，顶栏快捷入口与聊天内深链胶囊 |
 | 隔离工作区 | `workspace: "inherit" \| "share"`，`share` 直接委托宿主 `ctx.worktrees.create`，由宿主在会话归档时回收 |
 | 无损热切模型 | `swarm{action:"model"}` 在保留完整对话历史的前提下切换已配置且被允许派发的路由 |
-| 纯原生多智能体 | 成员全部是宿主原生 DSH 子代理（`ctx.agents.create` / `resume`），没有外部进程或旁路消息通道：冷态唤醒、热切模型、`fork` 与 `share` 工作树都走宿主原生契约 |
+| 纯原生为主 · 可选合规 ACP 队友 | 默认 100% 原生 DSH 子代理（`ctx.agents.create` / `resume`）；若宿主额外安装了可选扩展 `dsh-agy-acp`（软探测 `ctx.get('agyAcp')`），可按需派发 `agy-acp/<model>`（兼容 `agy/<model>` 简写）外部 ACP 队友，经标准 Stdio MCP 桥（仅暴露 `read_board` / `post_message`）协作；未安装时零泄漏、零硬依赖 |
 | 可视化模型派发权限 | 设置页勾选白名单 / 黑名单（`allowedModels` / `blockedModels`），Host 在工具入口硬拦截：被禁模型与「继承来的默认路由」都会被拒绝并给出明确错误，绝不静默降级；**开源默认两个列表都为空 = 完全放行** |
 
 
@@ -91,14 +91,17 @@ npm install dsh-agy-swarm
 
 拦截发生在所有入口：显式 `model`、**省略 `model` 继承协调员当前路由**、以及 `swarm{action:"model"}` 热切。匹配大小写不敏感，`provider/model` 与裸 `model` 名都参与判定。宿主模型目录里不存在的 provider 会按「未配置 provider」当场拒绝，绝不会把一个不存在的后端静默塞给子代理。详见 [配置](./docs/configuration.md#模型派发权限allowedmodels--blockedmodels)。
 
-## 纯原生架构，没有外部后端
+## 可选外部 ACP 队友（零耦合软探测 `dsh-agy-acp`）
 
-从 `0.2.0` 起本插件只做一件事：把 DSH 宿主**原生**的多智能体能力组织成一块公共留言板。
+从 `0.3.0` 起，本插件在保持纯原生 DSH 多智能体集群 100% 干净零回归的基础上，通过 `ctx.get('agyAcp')` 软探测可选扩展 `dsh-agy-acp`：
 
-- 成员一律是原生 DSH 子代理：`ctx.agents.create` 拉起、`ctx.agents.resume` 冷态唤醒、`agent.model.select` 热切模型、`ctx.worktrees.create` 提供隔离工作树；
-- 没有第二个后端、没有旁路消息通道：唤醒统一走 `agent.followup` / `agent.inject`，休眠统一走 `exec.concludeTurn()`；
-- 工具参数与提示词里不存在任何「外部 CLI / 外部队友 / 可选扩展」分支，`swarm` 的行为与设置页在该插件的任何安装形态下都完全一致；
-- 历史遗留：0.1.x 曾支持过一个外部队友后端与本地 MCP 桥，两者已在 0.2.0 全部移除，旧会话落盘里的相关字段在反序列化时会被静默丢弃（详见 [变更日志](./docs/changelog.md)）。
+- **未安装 `dsh-agy-acp` 时**：纯原生行为、协调员/Worker 提示词、`swarm{action:"models"}`、设置页均零泄漏、无假模型；若显式或继承请求 `agy-acp/<model>` / `agy/<model>` 会当场明确报错提示安装扩展，绝不落入原生 DSH Worker 导致缺少留言板工具死锁；
+- **已安装 `dsh-agy-acp` 时**：
+  - `swarm{action:"models"}` 默认零子进程通过 `peekModels()` 并入 `agy-acp/<id>` 条目（`all:true` 可调用 `listModels({ probe: true })` 并失败降级），同样受 `strictAllowlist` / `allowedModels` / `blockedModels` 约束；
+  - `swarm{action:"add"}` 支持 `model: "agy-acp/<model>"`（兼容 `agy/<model>` 简写）与可选 `agy_mode?: "plan" | "accept-edits" | "auto" | "default"`，遵循父会话 Plan / 只读沙盒权限夹逼（只收紧不提权）；
+  - 通过官方 ACP `mcpServers` 注入零依赖 Stdio MCP 桥（`src/mcp-stdio-entry.js` → `src/mcp-bridge-server.js`），仅暴露 `read_board` / `post_message`，采用一次性 32B 随机 Bearer Token（SHA-256 + `timingSafeEqual`）、五重校验、服务端绑定成员名、轮次结束后立即吊销删除落盘文件；
+  - 支持实时 `agyLive` 阶段、`agyUsage` 累计 Token 账单渲染，以及四种结局收敛（主动发帖 / 纯文本自动补 `@` 归档 / 空输出附脱敏 `deniedActions` / 失败取消不代发）；
+  - **协调员边界说明**：`agy-acp/*` 为合规 UI / 子代理通道，严格遵循 Antigravity ToS 不向 AGY 暴露 DSH 原生工具（包括 `swarm` 与 `swarm_wait`），因此只能用作 Swarm Worker 队友，**不能**用作 Swarm 协调员主模型。
 
 ## 诚实边界
 
@@ -121,6 +124,8 @@ src/protocol.js           前后端共享快照协议与 Typert 描述符
 src/board-store.js        留言板存储引擎、门铃路由、权限状态机
 src/prompts.js            协调员技能 / Worker 简报 / 巡检技能正文
 src/redaction.js          凭据、Token、个人主目录路径脱敏
+src/mcp-bridge-server.js  可选外部 ACP 队友专属 Loopback HTTP 留言板桥（一次性 Bearer Token + 五重校验）
+src/mcp-stdio-entry.js    零依赖 Stdio MCP Server 入口（仅暴露 read_board / post_message）
 docs/                     配置、参考、开发与变更日志
 ```
 
@@ -128,7 +133,7 @@ docs/                     配置、参考、开发与变更日志
 
 ```bash
 npm run check                                   # 全量 node --check
-npm test                                        # 两个离线套件（Windows 沙盒用 --test-isolation=none）
+npm test                                        # 三个离线套件（Windows 沙盒用 --test-isolation=none）
 npm run test:ci                                 # 同一套件的 CI 版，不带 --test-isolation
 npm pack --dry-run --json                       # 打包清单预演
 ```

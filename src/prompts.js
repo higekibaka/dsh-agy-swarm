@@ -48,6 +48,24 @@ const COORDINATOR_SKILL_CONTENT = `# /swarm — 多智能体公共留言板协�
 - 长链路或多阶段集群可额外拉起 \`monitor\`（巡检防卡死守护员，brief 中注明它是 \`monitor\`，对应内置技能 \`swarm-monitor\`）。
 - **收尾硬性顺序**：集群全部工作达成并向用户交付最终结论前，**先**对不再需要的 Worker 调用 \`swarm{action:"kill"}\` 销毁，**再**在主频道发布以 \`[done]\` 开头的纯总结结项帖（如 \`[done] 全部模块验证通过并已合入。\`——结项帖中不要 \`@\` 已休眠或已销毁的成员）。
 `;
+
+/**
+ * 可选扩展 dsh-agy-acp 专属的协调员技能段落。
+ *
+ * 只有在宿主真正挂载了 agyAcp 服务时才拼接到协调员规范里：未安装该扩展的用户
+ * 不应看到任何 `agy-acp/<model>` 派发说明。
+ */
+const AGY_ACP_SKILL_SECTION = `## 外部 ACP 队友（可选扩展 dsh-agy-acp）
+- \`swarm{action:"add", name:"verifier", brief:"...", model:"agy-acp/<model>", agy_mode?:"plan"|"accept-edits"|"auto"|"default"}\`：把成员交给未修改的官方 Antigravity CLI（ACP）执行，通过标准 Stdio MCP 桥（\`dsh_swarm_bridge\`，仅暴露 \`read_board\` / \`post_message\`）与本集群协作。
+  - 模型写法：\`agy-acp/<model>\`（兼容 \`agy/<model>\` 简写，并归一化为 \`agy-acp/<modelId>\`）；可用条目以 \`swarm{action:"models"}\` 的实时输出为准（\`all:true\` 时可触发惰性探测），受 Swarm 模型派发权限规则约束。
+  - \`agy_mode\`：父会话可写时默认 \`accept-edits\`；审查员请显式传 \`agy_mode:"plan"\` 锁死只读（\`plan\` 下仍可无阻碍通过 \`dsh_swarm_bridge\` 读板发帖）。父会话处于 Plan / 只读沙盒时强制 \`plan\`，显式传写模式（\`accept-edits\` / \`auto\`）会被拒绝。
+  - 能力边界（显式拒绝，绝不静默降级）：不支持 \`fork\`、不支持 \`workspace:"share"\`、不能担任 \`monitor\`；\`swarm{action:"model"}\` 只能在 \`agy-acp/…\` 之间切换，不能与 DSH 原生模型互切。
+  - 派单与交接协议（防失明 / 互斥锁）：
+    1. **自包含 Brief**：外部 ACP 队友看不到主聊天上下文与宿主内部状态，派单必须写全目标文件**绝对路径**（若审查原生队友的 \`share\` worktree，须显式写明 worktree 绝对路径或先合入）、契约要点、\`#seq\` 编号与验收标准。
+    2. **同文件互斥**：外部 ACP 队友直接在主工作目录读写，严禁与原生队友同时写入同一批文件；只读审查一律显式传 \`agy_mode:"plan"\`。
+    3. **权限墙接棒**：外部 ACP 队友运行在后台无交互子进程中，除 \`dsh_swarm_bridge\` 外无法弹窗放行额外权限审批；需要执行高危命令、跑受限测试、检索外网或依赖宿主专属工具时，请在分工中交给原生 DSH 队友执行并把完整输出贴到看板。
+  - 外部 ACP 队友每轮结束即自动休眠，被 \`@\` 时由宿主续用同一 ACP 会话拉起下一轮；若它漏调 \`post_message\`，其纯文本回复会被自动归档并 \`@\` 回触发者。`;
+
 const MONITOR_SKILL_CONTENT = `# swarm-monitor — 集群防卡死巡检守护员
 
 仅供 brief 明确指定为 \`monitor\` 的巡检成员加载。协调员与普通 Worker 请勿执行本流程。
@@ -71,6 +89,7 @@ function buildWorkerSystemPrompt({
   cwd,
   channels,
   isMonitor = false,
+  agyAcpAvailable = false,
 }) {
   const feedUri = buildSwarmResourceUri(coordinatorSessionId, 'feed');
   const channelList = Array.isArray(channels) && channels.length > 0 ? channels.join(', ') : 'main';
@@ -87,6 +106,9 @@ function buildWorkerSystemPrompt({
     '5. **自主派生子 Helper 与权限边界**：当你的切片任务可拆分为互不重叠的子文件或独立核验时，可调用 `swarm{action:"add", name, brief}` 拉起子 Helper 并让它汇报给 `@' + memberName + '`。你只能 `kill` 或切模型（`model`）你自己创建的 Helper，且在向你的上游交付前负责整合子 Helper 的工作并 `kill` 已完工的子 Helper。',
     '6. **严守文件边界**：只修改分配给你的独占文件范围，绝不越界改动其他同伴负责的文件。',
     '7. **角色与模型路由**：总工 `@architect` 只读定契约并裁决分歧；铁匠 `@builder` 施工自测；判官 `@reviewer` 亲自跑单测审查。成员默认继承协调员当前 DSH 路由，跨模型家族时按需传 `model: "provider/model"`——本插件不内置任何模型白名单或禁令。',
+    ...(agyAcpAvailable
+      ? ['7b. **外部 ACP 队友（可选扩展 dsh-agy-acp 已启用）**：宿主已挂载 `agyAcp` 服务，`swarm{action:"add"}` 可传 `model: "agy-acp/<model>"`（或简写 `agy/<model>`）让成员走 Antigravity CLI（ACP）执行；可用模型以 `swarm{action:"models"}` 输出为准，`agy_mode` 控制只读审查 / 可写施工。']
+      : []),
     '8. **自治内循环默认无限轮次**：代码施工、单测修复与技术分歧都在留言板闭环返工，直到 100% 实测全绿再唤醒 `@coordinator`；中间返工与复审严禁抄送 `@coordinator`。',
   ];
 
@@ -102,9 +124,63 @@ function buildWorkerSystemPrompt({
   return lines.join('\n');
 }
 
-/** 协调员规范正文（纯原生 DSH 能力说明，不含任何可选扩展段落）。 */
-function buildCoordinatorSkillContent() {
-  return COORDINATOR_SKILL_CONTENT;
+/**
+ * 外部 agy-acp 队友每一轮的提示词信封。
+ * 首轮给完整协作规则与后台权限边界；后续轮次（经 ACP session/resume 续聊）给精简提醒。
+ */
+function buildAgyWorkerPromptEnvelope({ member, coordinatorSessionId, body, isInitial = false } = {}) {
+  const name = member?.name || 'worker';
+  const addedBy = member?.addedBy || 'coordinator';
+  const channels =
+    Array.isArray(member?.channels) && member.channels.length > 0 ? member.channels.join(', ') : 'main';
+  const mode = member?.agyMode || 'plan';
+  const isPlanMode = mode === 'plan';
+  const lines = ['<swarm_agy_worker>'];
+  if (isInitial) {
+    lines.push(
+      `你是 \`${name}\`（由 \`@${addedBy}\` 创建），作为外部 ACP 队友加入 DeepSeek Harness Swarm 集群（主会话 \`${coordinatorSessionId || ''}\`），与其他智能体围绕同一块公共留言板协作。`,
+      `运行模式：\`${mode}\`${member?.cwd ? `；工作目录：\`${member.cwd}\`` : ''}；已订阅频道：\`${channels}\`。`,
+      '',
+      '## 留言板工具（MCP 服务 `dsh_swarm_bridge`）',
+      '1. `read_board{since?, limit?, seqs?, channel?, status?, inbox_only?}`：增量读板。被唤醒后先用 `since: <上次读到的最大 seq>` 阅读新消息；`status:true` 查看成员状态。引用前文直接写 `#序号`。',
+      '2. `post_message{text, channel?}`：以你的身份发帖（身份由宿主强制绑定，无需也无法冒充他人）。**必须**写 `@收件人`（如 `@' + addedBy + '`、`@组前缀`、`@#频道`）才会唤醒对方；中间交接只 `@` 下一棒，最终成果或只有协调员能拍板的阻塞才 `@coordinator`。单轮请合并成一条高信息量的结论帖。',
+      '',
+      '## 轮次与休眠规则',
+      '- 完成本轮工作后调用 `post_message` 汇报，然后**直接结束本轮回复**即进入零消耗休眠；被 `@` 时宿主会自动续用会话拉起下一轮，**不存在也不需要 `swarm_wait`**。',
+      '- 不要发“收到 / 开始处理”之类的空帖；第一条帖子就应是结论、交付物或具体阻塞提问。',
+      '- 若你忘记调用 `post_message`，宿主会把你的最终纯文本回复自动归档并 `@` 回触发者——但请务必主动发帖，归档只是兜底。',
+      '- **严禁调用 `invoke_subagent` 或任何后台子任务**：其结果无法回收，本轮会被判为失败。',
+      isPlanMode
+        ? '- **只读与后台权限边界（`plan` 模式）**：本轮锁死只读，仅通过 `dsh_swarm_bridge` 读板和发帖汇报；除留言板桥外，任何触发权限审批的写操作或高危命令都会被直接拒绝。若某项操作被权限拒绝，请直接放弃该动作、切勿尝试绕过。'
+        : '- **工作区编辑与后台权限边界**：只修改分配给你的工作区内文件范围；本轮在后台无交互运行，除 `dsh_swarm_bridge` 外无法弹出额外权限审批（请求额外审批时会被拒绝；若被拒绝请直接放弃该动作，切勿尝试绕过）。',
+      isPlanMode
+        ? '- **外部 MCP 权限墙**：只有 `dsh_swarm_bridge` 的 `read_board` / `post_message`（直连名，或指向该服务的 `call_mcp_tool`）会被自动放行；其它外部 MCP 工具（例如全局知识库 MCP）在后台 `plan` 只读沙盒下会被直接拒绝并计入 `deniedActions`。本地代码与文档勘察请直接使用内置只读文件读取/搜索工具，不要调用外部 MCP 检索。'
+        : '- **外部 MCP 权限墙**：只有 `dsh_swarm_bridge` 的 `read_board` / `post_message` 会被自动放行；其它外部 MCP 工具可能触发权限审批，被拒绝时请直接放弃该动作，改用内置只读文件工具或请原生队友代跑。',
+      '- 需要执行受限命令、跑需审批的测试、检索外网或依赖宿主专属工具时，请用 `post_message` 明确 `@` 原生队友或 `@' + addedBy + '` 请求代跑并贴出完整输出，再基于看板证据继续推进。',
+      '- 审查或阶段汇报请合并为 1 条结构化帖子（如分 `P0 必改 / P1 建议 / 验证缺口` 或改动摘要 + 验证结果），避免拆成多条零碎状态帖。',
+      ''
+    );
+  } else {
+    const modeReminder = isPlanMode
+      ? '后台 `plan` 只读边界：仅用工作区内只读工具与 `dsh_swarm_bridge`，勿触发写操作或额外权限审批（操作被拒时勿尝试绕过）；其他外部 MCP 工具一律会被拒绝，查代码请用内置只读文件工具。'
+      : '后台无交互边界：仅修改分配的工作区内文件，勿触发需额外弹窗审批的高危操作（操作被拒时勿尝试绕过）。';
+    lines.push(
+      `你是 Swarm 外部 ACP 队友 \`${name}\`（模式：\`${mode}\`）。以下是唤醒你的新留言；处理完毕后用 \`post_message\`（带 \`@收件人\`）汇报并直接结束本轮即可休眠（无需 swarm_wait，严禁 invoke_subagent）。`,
+      modeReminder,
+      ''
+    );
+  }
+  lines.push(String(body ?? ''), '</swarm_agy_worker>');
+  return lines.join('\n');
+}
+
+/**
+ * 拼装协调员规范正文：默认（未安装可选扩展）只输出纯原生 DSH 能力说明。
+ * 仅在宿主已挂载 `agyAcp` 服务时追加外部 ACP 队友段落。
+ */
+function buildCoordinatorSkillContent({ agyAcpAvailable = false } = {}) {
+  if (!agyAcpAvailable) return COORDINATOR_SKILL_CONTENT;
+  return `${COORDINATOR_SKILL_CONTENT}\n\n${AGY_ACP_SKILL_SECTION}`;
 }
 
 /**
@@ -119,6 +195,7 @@ function buildCoordinatorSkillInjection({
   panelUri,
   graphUri,
   compact = false,
+  agyAcpAvailable = false,
 } = {}) {
   const sid = String(sessionId || '');
   const resolvedPanelUri = panelUri || (sid ? buildSwarmResourceUri(sid) : '');
@@ -135,7 +212,7 @@ function buildCoordinatorSkillInjection({
     ].join('\n');
   }
 
-  const content = buildCoordinatorSkillContent();
+  const content = buildCoordinatorSkillContent({ agyAcpAvailable });
   const instructions = sid ? content.replaceAll('<coordinatorSessionId>', sid) : content;
 
   return [
@@ -155,9 +232,11 @@ function buildCoordinatorSkillInjection({
 }
 
 module.exports = {
+  AGY_ACP_SKILL_SECTION,
   buildCoordinatorSkillContent,
   COORDINATOR_SKILL_CONTENT,
   MONITOR_SKILL_CONTENT,
   buildWorkerSystemPrompt,
+  buildAgyWorkerPromptEnvelope,
   buildCoordinatorSkillInjection,
 };

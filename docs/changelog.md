@@ -1,5 +1,20 @@
 # 变更日志
 
+## [0.3.0] - 2026-12-01
+
+### 新增 · 轻量、零耦合的可选 `agy-acp` 队友后端
+
+- **软探测与零破坏**：通过 `ctx.get('agyAcp')` 软探测可选扩展 `dsh-agy-acp`（零 `dependencies` / `peerDependencies` 硬耦合）。未安装该扩展时，纯原生 Swarm 行为、`swarm{action:"models"}`、设置页与提示词保持 100% 干净零泄漏。
+- **路由识别与死锁防呆**：`swarm{action:"add"}` 与 `swarm{action:"model"}` 统一识别 `agy-acp/<model>` 与 `agy/<model>` 简写（归一化为 `agy-acp/<modelId>`），并覆盖「省略 `model` 继承协调员当前 `agy-acp/*` 默认路由」场景；若未挂载 `ctx.agyAcp` 则当场明确报错提示安装扩展，绝不允许落入原生 DSH Worker 导致缺少留言板工具死锁。所有 `strictAllowlist` / `allowedModels` / `blockedModels` 规则对 `agy-acp/*`（含简写）同等生效。
+- **模型目录与 `agy_mode` 权限夹逼**：挂载 `ctx.agyAcp` 后，`swarm{action:"models"}` 默认通过 `peekModels()` 零子进程并入 `agy-acp/<id>` 条目，`all: true` 调用 `listModels({ probe: true })` 并在失败时降级回 `peekModels()`；`getSwarmModels` 同步返回 `backend: 'agy-acp'` 供设置页勾选。`swarm{action:"add"}` 支持可选 `agy_mode?: "plan" | "accept-edits" | "auto" | "default"`（传给原生 DSH 成员报错），严格遵循父会话 Plan / 只读沙盒权限夹逼（只收紧不提权）。
+- **合规留言板 MCP 桥**：恢复 `src/mcp-bridge-server.js` 与 `src/mcp-stdio-entry.js`（仅暴露 `read_board` 与 `post_message`）：一次性 32B 随机 Bearer Token（SHA-256 + `timingSafeEqual`、原子写 0600 文件、轮次结束 / 取消 / `kill` / `[done]` / `dispose` 立即吊销删文件）、五重校验、服务端绑定成员名、单轮发帖上限保护；`mcp-stdio-entry.js` 对 `server/discover` 返回 JSON-RPC `-32601` 优雅降级、自适应 NDJSON 与 `Content-Length`；向 `ctx.agyAcp.runDirectTurn` 严格传入 `[{ name: 'dsh_swarm_bridge', command, args, env: [{ name, value }] }]` 与 `autoApproveToolNames` 白名单函数，确保 `plan` 模式审查员也能无阻碍读板发帖。
+- **调度、四种结局与实时面板**：门铃唤醒非阻塞触发 `runDirectTurn`，实时同步 `agyLive` 与累计 `agyUsage`（兼容 `{ inputTokens, cacheReadTokens, outputTokens, reasoningTokens, totalTokens }`）到快照与 `client.js` 成员卡片；完整支持四种结局处理（主动发帖休眠 / 漏发帖纯文本自动补 `@` 归档 / 空输出附脱敏 `deniedActions` / 失败取消绝不代发半截文本）；`kill` / `[done]` / `dispose` 完整吊销 Token、调 `stopWorker` 并关闭桥。
+- **测试套件**：新增 `test/swarm-agy-acp.test.mjs` 契约级回归套件并更新 `test/swarm-open-source.test.mjs`（保持开源中立性与未安装零泄漏校验）。
+
+## [0.2.1] - 2026-11-20
+
+- 为六个 Swarm 工具声明 `deferLoading` 元数据（顶层 `swarm` 入口 `true`，活跃态看板与监控工具 `false`）。
+
 ## [0.2.0] - 2026-11-15
 
 ### 重构 · 收敛为纯原生 DSH 多智能体集群

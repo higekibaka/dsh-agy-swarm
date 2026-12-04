@@ -46,7 +46,46 @@
     share: 'Git 工作树 (share)',
   });
 
-  // ── 专属设置页（settings.section id: 'dsh-agy-swarm'）────────────────────
+  /** 外部 agy-acp 队友的阶段文案（对齐 Host AGY_PHASE_LABELS）。 */
+  const AGY_PHASE_TEXT = Object.freeze({
+    queued: '排队中',
+    starting: '启动中',
+    spawn: '进程启动',
+    spawning: '进程启动',
+    initialize: 'ACP 握手',
+    initializing: 'ACP 握手',
+    resume: '恢复会话',
+    new: '建会话',
+    creating_session: '建会话',
+    load: '加载会话',
+    loading_session: '加载会话',
+    configure: '应用配置',
+    configuring: '应用配置',
+    thinking: '思考中',
+    tool: '执行工具',
+    awaiting_permission: '等待审批',
+    responding: '生成中',
+    prompt: '生成中',
+    prompting: '生成中',
+    cancelling: '取消中',
+    stopping: '停止中',
+  });
+
+  /** Token 数量紧凑展示（1.2K / 3.4M）。 */
+  function formatTokenCount(value) {
+    if (!Number.isFinite(value) || value < 0) return '0';
+    if (value < 1000) return String(value);
+    if (value < 1000000) return (value / 1000).toFixed(value < 10000 ? 1 : 0) + 'K';
+    return (value / 1000000).toFixed(1) + 'M';
+  }
+
+  /** 缓存命中率百分比（0..1 → 87.5%）。 */
+  function formatHitRate(value) {
+    if (!Number.isFinite(value) || value <= 0) return '0%';
+    return (Math.min(1, value) * 100).toFixed(value < 0.1 ? 1 : 0) + '%';
+  }
+
+  // ── 插件详情页内联配置面板（plugins.bundle.config, key: 'dsh-agy-swarm'）──
 
   const SWARM_SETTINGS_ID = 'dsh-agy-swarm';
   const SWARM_SETTINGS_NS = 'settings.dshAgySwarm';
@@ -313,6 +352,63 @@
     return 'waiting';
   }
 
+  function nonNegInt(value, fallback = 0) {
+    return Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+  }
+
+  function normalizeAgyLive(raw) {
+    if (!isPlainObject(raw)) return null;
+    const phase = typeof raw.phase === 'string' ? raw.phase.slice(0, 32) : '';
+    if (!phase) return null;
+    return {
+      runId: typeof raw.runId === 'string' ? raw.runId.slice(0, 64) : '',
+      phase,
+      pid: Number.isSafeInteger(raw.pid) && raw.pid > 0 ? raw.pid : 0,
+      activity: typeof raw.activity === 'string' ? raw.activity.slice(0, 240) : '',
+    };
+  }
+
+  function normalizeHitRate(raw, cacheRead, totalInput) {
+    let value = 0;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      value = raw >= 0 && raw <= 1 ? raw : raw > 1 && raw <= 100 ? raw / 100 : 0;
+    } else if (totalInput > 0 && cacheRead > 0) {
+      value = cacheRead / totalInput;
+    }
+    return Math.round(Math.min(1, Math.max(0, value)) * 10000) / 10000;
+  }
+
+  function normalizeAgyUsage(raw) {
+    if (!isPlainObject(raw)) return null;
+    const totalInput = nonNegInt(raw.totalInput, 0);
+    const cacheRead = Math.min(nonNegInt(raw.cacheRead, 0), totalInput);
+    const totalOutput = nonNegInt(raw.totalOutput, 0);
+    const last = isPlainObject(raw.lastTurnTokens)
+      ? {
+          stepCount: nonNegInt(raw.lastTurnTokens.stepCount, 0),
+          totalInput: nonNegInt(raw.lastTurnTokens.totalInput, 0),
+          cacheRead: nonNegInt(raw.lastTurnTokens.cacheRead, 0),
+          totalOutput: nonNegInt(raw.lastTurnTokens.totalOutput, 0),
+          thinking: nonNegInt(raw.lastTurnTokens.thinking, 0),
+          cacheHitRate: normalizeHitRate(
+            raw.lastTurnTokens.cacheHitRate,
+            nonNegInt(raw.lastTurnTokens.cacheRead, 0),
+            nonNegInt(raw.lastTurnTokens.totalInput, 0)
+          ),
+        }
+      : null;
+    return {
+      turns: nonNegInt(raw.turns, 0),
+      stepCount: nonNegInt(raw.stepCount, 0),
+      totalInput,
+      cacheRead,
+      totalOutput,
+      thinking: Math.min(nonNegInt(raw.thinking, 0), totalOutput),
+      cacheHitRate: normalizeHitRate(raw.cacheHitRate, cacheRead, totalInput),
+      lastTurnTokens: last,
+    };
+  }
+
   function normalizeMember(raw) {
     if (!isPlainObject(raw)) return null;
     const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : null;
@@ -328,6 +424,13 @@
       sessionId: typeof raw.sessionId === 'string' ? raw.sessionId : '',
       role: typeof raw.role === 'string' && raw.role ? raw.role : (name === 'coordinator' ? 'coordinator' : (name === 'monitor' || name.startsWith('monitor-') ? 'monitor' : 'worker')),
       addedBy: typeof raw.addedBy === 'string' && raw.addedBy ? raw.addedBy : 'coordinator',
+      backend: typeof raw.backend === 'string' && raw.backend ? raw.backend : 'dsh',
+      agyWorkerName: typeof raw.agyWorkerName === 'string' ? raw.agyWorkerName : '',
+      agyMode: typeof raw.agyMode === 'string' ? raw.agyMode : '',
+      agyContextReset: raw.agyContextReset === true,
+      agyNotice: typeof raw.agyNotice === 'string' ? raw.agyNotice : '',
+      agyLive: killed ? null : normalizeAgyLive(raw.agyLive),
+      agyUsage: normalizeAgyUsage(raw.agyUsage),
       provider,
       model,
       modelDisplay,
@@ -467,7 +570,12 @@
       if (clean && !keys.includes(clean)) keys.push(clean);
     };
     push(entry?.key);
-    if (entry?.provider && entry?.model) push(entry.provider + '/' + entry.model);
+    if (entry?.provider && entry?.model) {
+      push(entry.provider + '/' + entry.model);
+      const lowerProvider = String(entry.provider).trim().toLowerCase();
+      if (lowerProvider === 'agy-acp') push('agy/' + entry.model);
+      else if (lowerProvider === 'agy') push('agy-acp/' + entry.model);
+    }
     push(entry?.model);
     return keys;
   }
@@ -1215,6 +1323,13 @@
    * supporting both the continuable subagent descriptor object and single-string fallback.
    */
   function openMemberSession(ctx, snapshot, member) {
+    if (member && member.backend === 'agy-acp') {
+      return {
+        ok: false,
+        reason: 'external-agy',
+        error: '@' + member.name + ' 是外部 ACP 队友，没有原生会话轨迹；请通过 Swarm 留言板与其交互',
+      };
+    }
     const workspace = resolveService(ctx, 'uiWorkspace');
     if (!workspace || typeof workspace.openSession !== 'function') {
       return { ok: false, error: '当前环境不支持会话切换（uiWorkspace 不可用）' };
@@ -1247,6 +1362,31 @@
       try {
         workspace.openSession(targetId);
         return { ok: true, sessionId: targetId, mode: 'direct-fallback' };
+      } catch (fallbackErr) {
+        return { ok: false, error: formatErrorMessage(fallbackErr) };
+      }
+    }
+  }
+
+  /** 打开可选扩展 dsh-agy-acp 的右侧栏 ACP 监控面板（仅在具备 agyWorkerName 时跳转，绝不回退 coordinator/global）。 */
+  function openMemberAcpMonitor(ctx, snapshot, member) {
+    const sidebarRight = resolveService(ctx, 'sidebarRight');
+    if (!sidebarRight || typeof sidebarRight.openResource !== 'function') {
+      return { ok: false, error: '右侧边栏服务 sidebarRight 暂不可用' };
+    }
+    const targetKey =
+      member && typeof member.agyWorkerName === 'string' ? member.agyWorkerName.trim() : '';
+    if (!targetKey) {
+      return { ok: false, error: '该外部 ACP 成员缺少 workerKey，无法打开 ACP 监控面板' };
+    }
+    const address = 'dsh-resource://agy-acp/' + encodeURIComponent(targetKey);
+    try {
+      sidebarRight.openResource(address, { kind: 'agy-acp' });
+      return { ok: true, address };
+    } catch {
+      try {
+        sidebarRight.openResource(address);
+        return { ok: true, address };
       } catch (fallbackErr) {
         return { ok: false, error: formatErrorMessage(fallbackErr) };
       }
@@ -1580,8 +1720,6 @@
       };
 
       return h('section', { className: 'dsh-swarm-settings', 'data-settings-id': SWARM_SETTINGS_ID, 'aria-label': t('title') },
-        h('h2', null, t('title')),
-        h('p', { className: 'dsh-swarm-settings-hint' }, t('subtitle')),
         h('div', { className: 'dsh-swarm-settings-summary', role: 'region', 'data-role': 'summary' },
           isReady
             ? h('span', null,
@@ -1825,8 +1963,7 @@
     '.dsh-swarm-jump-hint{margin-left:auto;font-size:11px;color:var(--dsw-alias-label-tertiary)}',
     '.dsh-swarm-badge-live{color:var(--dsw-alias-state-success-primary,#10b981);background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#10b981) 14%,transparent)}',
     '.dsh-swarm-member-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:2px}',
-    '.dsh-swarm-settings{display:flex;flex-direction:column;gap:10px;font-size:12.5px;line-height:1.6;color:var(--dsw-alias-label-primary)}',
-    '.dsh-swarm-settings h2{margin:0;font-size:15px}',
+    '.dsh-swarm-settings{max-width:100%;display:flex;flex-direction:column;gap:10px;padding:4px 0 0;font-size:12.5px;line-height:1.6;color:var(--dsw-alias-label-primary)}',
     '.dsh-swarm-settings h3{margin:0 0 2px;font-size:12.5px;font-weight:600}',
     '.dsh-swarm-settings-summary{padding:8px 11px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-2,transparent);font-size:11.5px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}',
     '.dsh-swarm-settings-card{padding:10px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:9px;background:var(--dsw-alias-bg-layer-2,transparent);display:flex;flex-direction:column;gap:7px}',
@@ -2432,6 +2569,11 @@
           setNavError(res.ok ? '' : (res.error || '无法打开成员会话'));
         };
 
+        const handleAcpMonitor = (member) => {
+          const res = openMemberAcpMonitor(ctx, snapshot, member);
+          setNavError(res.ok ? '' : (res.error || '无法打开 ACP 监控面板'));
+        };
+
         return h(React.Fragment, null,
           navError
             ? h('div', { className: 'dsh-swarm-member-error', role: 'alert' }, navError)
@@ -2459,16 +2601,26 @@
                     : member.state;
                 const stateMeta = STATE_META[displayState] || STATE_META.waiting;
                 const wsLabel = WORKSPACE_LABELS[member.workspace] || member.workspace;
-                return h('button', {
+                const isExternalAgy = member.backend === 'agy-acp';
+                const live = isExternalAgy ? member.agyLive : null;
+                const usage = isExternalAgy ? member.agyUsage : null;
+                const liveLabel = live ? (AGY_PHASE_TEXT[live.phase] || live.phase) : '';
+                const tokenLabel = usage
+                  ? '↑' + formatTokenCount(usage.totalInput) + ' ↓' + formatTokenCount(usage.totalOutput)
+                  : '';
+                const hitLabel = usage ? '缓存 ' + formatHitRate(usage.cacheHitRate) : '';
+                return h(isExternalAgy ? 'div' : 'button', {
                   key: member.name,
-                  type: 'button',
+                  ...(isExternalAgy ? { role: 'group', 'data-swarm-backend': 'agy-acp' } : { type: 'button' }),
                   className: 'dsh-swarm-member',
                   'data-swarm-member': member.name,
                   'data-killed': String(member.killed),
                   style: depth > 0 ? { marginLeft: String(Math.min(depth * 14, 42)) + 'px', width: `calc(100% - ${Math.min(depth * 14, 42)}px)` } : undefined,
                   title: (member.cwd ? ('工作目录: ' + member.cwd + '\n') : '') +
-                    '查看该成员原生会话轨迹（只读浏览历史；唤醒与交互统一走 Swarm 留言板）',
-                  onClick: () => handleOpen(member),
+                    (isExternalAgy
+                      ? '外部 ACP 队友：没有原生会话轨迹，唤醒与交互统一走 Swarm 留言板'
+                      : '查看该成员原生会话轨迹（只读浏览历史；唤醒与交互统一走 Swarm 留言板）'),
+                  ...(isExternalAgy ? {} : { onClick: () => handleOpen(member) }),
                 },
                   h('div', { className: 'dsh-swarm-member-top' },
                     depth > 0 ? h('span', { style: { opacity: 0.55, fontSize: '12px' }, 'aria-hidden': true }, '↳') : null,
@@ -2478,11 +2630,23 @@
                     member.role && member.role !== 'worker'
                       ? h('span', { className: 'dsh-swarm-badge' }, member.role)
                       : null,
-                    h('span', { className: 'dsh-swarm-jump-hint' }, '查看会话轨迹 →')
+                    isExternalAgy
+                      ? h('span', { className: 'dsh-swarm-badge', title: '外部 ACP 队友（dsh-agy-acp），通过留言板交互' }, 'ACP · 外部队友')
+                      : h('span', { className: 'dsh-swarm-jump-hint' }, '查看会话轨迹 →'),
+                    live
+                      ? h('span', {
+                          className: 'dsh-swarm-badge dsh-swarm-badge-live',
+                          'data-agy-phase': live.phase,
+                          title: '实时阶段（来源：dsh-agy-acp onProgress）',
+                        }, '⚡ ' + liveLabel)
+                      : null
                   ),
                   h('div', { className: 'dsh-swarm-member-meta' },
-                    h('span', { className: 'dsh-swarm-badge', title: 'DSH 模型路由' },
+                    h('span', { className: 'dsh-swarm-badge', title: isExternalAgy ? '外部 ACP 模型' : 'DSH 模型路由' },
                       member.modelDisplay + (member.reasoningEffort ? ' · ' + member.reasoningEffort : '')),
+                    isExternalAgy && member.agyMode
+                      ? h('span', { className: 'dsh-swarm-badge', 'data-role': 'agy-mode' }, '模式: ' + member.agyMode)
+                      : null,
                     h('span', null, wsLabel),
                     member.addedBy
                       ? h('span', null, '上级: @' + member.addedBy)
@@ -2495,6 +2659,44 @@
                       ? h('span', null, '频道: ' + member.channels.map((c) => '#' + c).join(', '))
                       : null
                   ),
+                  isExternalAgy && (live || usage)
+                    ? h('div', { className: 'dsh-swarm-member-meta', 'data-role': 'agy-live' },
+                        live
+                          ? h('span', {
+                              className: 'dsh-swarm-badge',
+                              'data-role': 'agy-pid',
+                              title: live.pid > 0 ? 'ACP 进程 PID' : '宿主托管进程（未暴露 PID）',
+                            }, live.pid > 0 ? 'PID ' + String(live.pid) : '宿主托管' + (live.runId ? ' · ' + live.runId : ''))
+                          : null,
+                        usage
+                          ? h('span', { className: 'dsh-swarm-badge', 'data-role': 'agy-tokens', title: '累计输入 / 输出 Token' }, tokenLabel)
+                          : null,
+                        usage
+                          ? h('span', { className: 'dsh-swarm-badge', 'data-role': 'agy-cache', title: '缓存命中率 = cacheRead / totalInput' }, hitLabel)
+                          : null,
+                        usage && usage.turns > 0
+                          ? h('span', null, '累计 ' + String(usage.turns) + ' 轮' + (usage.stepCount > 0 ? ' / ' + String(usage.stepCount) + ' 步' : ''))
+                          : null
+                      )
+                    : null,
+                  isExternalAgy && member.agyWorkerName
+                    ? h('div', { className: 'dsh-swarm-member-actions' },
+                        h('button', {
+                          type: 'button',
+                          className: 'dsh-swarm-card-btn',
+                          'data-action': 'open-acp-monitor',
+                          title: '打开右侧栏 ACP 实时监控面板',
+                          onClick: () => handleAcpMonitor(member),
+                        }, '查看 ACP 监控 →')
+                      )
+                    : null,
+                  isExternalAgy && (member.agyContextReset || member.agyNotice)
+                    ? h('div', {
+                        className: 'dsh-swarm-member-meta',
+                        'data-role': 'agy-context-reset',
+                        role: 'status',
+                      }, 'ℹ ' + (member.agyNotice || 'ACP 历史会话未能恢复，已以新会话继续'))
+                    : null,
                   member.activity
                     ? h('div', { className: 'dsh-swarm-member-activity' }, '⚡ ' + member.activity)
                     : null,
@@ -3101,7 +3303,7 @@
       }
 
 
-      // ── 专属设置页（settings.section id: 'dsh-agy-swarm', order: 39）────────
+      // ── 插件详情页内联配置面板（plugins.bundle.config, key: 'dsh-agy-swarm'）──
       const mountSettingsSection = (sctx) => {
         const configForms = resolveService(sctx, 'configForms');
         const localeSvc = resolveService(sctx, 'locale');
@@ -3147,25 +3349,31 @@
         const register = (...registerArgs) => {
           const served = registerArgs.find((arg) => arg && typeof arg.has === 'function');
           const form = configForms.get(pickSettingsId(served));
+          // 宿主渲染 keyed slot 时只传 { view: 'page' }；闭包兜底保证 form/t/loadModels 可用，
+          // 同时保留 props 覆盖入口以兼容单测与宿主未来显式注入。
+          const InlineBundleConfig = (props) => h(Section, {
+            form,
+            t: bindLocale(),
+            loadModels: loadSwarmModels,
+            ...(props || {}),
+          });
           return slotSvc.register({
-            name: 'settings.section',
-            id: SWARM_SETTINGS_ID,
-            order: SWARM_SETTINGS_ORDER,
-            label: () => bindLocale()('title'),
+            name: 'plugins.bundle.config',
+            key: SWARM_SETTINGS_ID,
             locale: SWARM_SETTINGS_NS,
             inject: () => ({ form, t: bindLocale(), loadModels: loadSwarmModels }),
-          }, Section);
+          }, InlineBundleConfig);
         };
         if (typeof configForms.whileServed === 'function') {
           // whileServed 是「任一命名空间被服务即回调」，因此新/旧 id 可同时关注。
           offs.push(configForms.whileServed([SWARM_SETTINGS_ID, SWARM_SETTINGS_ID_LEGACY], (served) => {
             const inner = typeof slotSvc.inject === 'function'
-              ? slotSvc.inject('settings.section', () => register(served))
+              ? slotSvc.inject('plugins.bundle.config', () => register(served))
               : register(served);
             return typeof inner === 'function' ? inner : () => {};
           }));
         } else if (typeof slotSvc.inject === 'function') {
-          offs.push(slotSvc.inject('settings.section', register));
+          offs.push(slotSvc.inject('plugins.bundle.config', register));
         } else {
           offs.push(register());
         }
@@ -3181,10 +3389,10 @@
       const configFormsDirect = resolveService(ctx, 'configForms');
       const localeDirect = resolveService(ctx, 'locale');
       if (configFormsDirect && localeDirect) {
-        ownEffect('dsh-swarm: settings section', () => mountSettingsSection(ctx));
+        ownEffect('dsh-swarm: inline bundle config', () => mountSettingsSection(ctx));
       } else if (typeof ctx.inject === 'function') {
         ctx.inject(['configForms', 'locale'], (sctx) => {
-          ownEffect('dsh-swarm: settings section', () => mountSettingsSection(sctx));
+          ownEffect('dsh-swarm: inline bundle config', () => mountSettingsSection(sctx));
         });
       }
 
@@ -3293,6 +3501,7 @@
     summarizeSwarmToolCall,
     openMemberSession,
     openMemberTranscript: openMemberSession,
+    openMemberAcpMonitor,
     createSwarmSettingsSection,
     parseSwarmModelsRequest,
     parseSwarmModelsResult,
@@ -3304,6 +3513,9 @@
     SWARM_SETTINGS_ID,
     SWARM_SETTINGS_ORDER,
     SETTINGS_DEFAULTS,
+    AGY_PHASE_TEXT,
+    formatTokenCount,
+    formatHitRate,
     SwarmClientPlugin,
   };
 

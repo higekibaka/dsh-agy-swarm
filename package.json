@@ -1,7 +1,7 @@
 {
   "name": "dsh-agy-swarm",
   "displayName": "Swarm Collaboration Cluster",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Multi-agent collaboration cluster for DeepSeek Harness: shared #seq message board, doorbell-based wakeups, zero-token sleeping, hot model switching, and a live feed/topology panel.",
   "license": "MIT",
   "author": "higekibaka",
@@ -34,6 +34,8 @@
     "./board-store": "./src/board-store.js",
     "./prompts": "./src/prompts.js",
     "./redaction": "./src/redaction.js",
+    "./mcp-bridge-server": "./src/mcp-bridge-server.js",
+    "./mcp-stdio-entry": "./src/mcp-stdio-entry.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json",
     "./icon": "./icon.svg",
@@ -100,6 +102,7 @@
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-chat",
         "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
         "@deepseek-ai/dsh-client-locale"
       ],
       "immediately": true
@@ -110,8 +113,8 @@
   },
   "icon": "./icon.svg",
   "scripts": {
-    "test": "node --test --test-isolation=none test/swarm.test.mjs test/swarm-open-source.test.mjs",
-    "test:ci": "node --test test/swarm.test.mjs test/swarm-open-source.test.mjs",
-    "check": "node --check index.js && node --check client.js && node --check runtime.js && node --check src/protocol.js && node --check src/board-store.js && node --check src/prompts.js && node --check src/redaction.js"
+    "test": "node --test --test-isolation=none test/swarm.test.mjs test/swarm-open-source.test.mjs test/swarm-agy-acp.test.mjs",
+    "test:ci": "node --test test/swarm.test.mjs test/swarm-open-source.test.mjs test/swarm-agy-acp.test.mjs",
+    "check": "node --check index.js && node --check client.js && node --check runtime.js && node --check src/protocol.js && node --check src/board-store.js && node --check src/prompts.js && node --check src/redaction.js && node --check src/mcp-bridge-server.js && node --check src/mcp-stdio-entry.js"
   }
 }

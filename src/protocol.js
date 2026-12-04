@@ -15,6 +15,8 @@ const PLUGIN_ID = 'dsh-agy-swarm';
 const SWARM_SETTINGS_ID = 'dsh-agy-swarm';
 const SWARM_SETTINGS_NS = 'settings.dshAgySwarm';
 const SWARM_SETTINGS_ID_LEGACY = 'local-dsh-swarm';
+/** 可选 ACP 扩展包名（未安装时纯原生 Swarm 100% 可用且零泄漏）。 */
+const AGY_ACP_PLUGIN_NAME = 'dsh-agy-acp';
 const SWARM_SERVICE_NAME = 'dsh-swarm';
 const SWARM_TYPERT_PACKAGE = 'dsh-swarm';
 const SWARM_RESOURCE_PROTOCOL = 'swarm';
@@ -33,6 +35,28 @@ const SWARM_MODELS_METHOD = 'getSwarmModels';
 const SWARM_TABS = Object.freeze(['feed', 'members', 'graph']);
 const MEMBER_STATES = Object.freeze(['waiting', 'working', 'stopped', 'killed']);
 const WORKSPACE_MODES = Object.freeze(['inherit', 'share']);
+const AGY_BACKEND = 'agy-acp';
+const AGY_MODES = Object.freeze(['plan', 'accept-edits', 'auto', 'default']);
+/**
+ * agy-acp 轮次实时阶段（对齐 dsh-agy-acp onProgress phase）。
+ * 本插件只透传展示，未知阶段原样保留字符串。
+ */
+const AGY_LIVE_PHASES = Object.freeze([
+  'queued',
+  'starting',
+  'spawn',
+  'initialize',
+  'resume',
+  'load',
+  'new',
+  'configure',
+  'thinking',
+  'tool',
+  'awaiting_permission',
+  'responding',
+  'prompt',
+  'settling',
+]);
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -134,6 +158,105 @@ function normalizeChannelSnapshot(raw) {
   };
 }
 
+/**
+ * agy-acp 实时阶段快照（JSON-safe）：`{ runId, phase, pid, activity }`。
+ * 成员空闲时为 null；pid 未知记 0（绝不写 undefined / NaN）。
+ */
+function normalizeAgyLive(raw) {
+  if (!isPlainObject(raw)) return null;
+  const phase = coerceString(raw.phase, '').slice(0, 32);
+  if (!phase) return null;
+  return {
+    runId: coerceString(raw.runId, '').slice(0, 64),
+    phase,
+    pid: Number.isSafeInteger(raw.pid) && raw.pid > 0 ? raw.pid : 0,
+    activity: redactSensitiveText(coerceString(raw.activity, ''), { maxChars: 240 }),
+  };
+}
+
+/** 缓存命中率归一化到 0..1（上游可能给 0..1 或 0..100 百分比）。 */
+function normalizeCacheHitRate(raw, cacheRead, totalInput) {
+  let value = 0;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    value = raw >= 0 && raw <= 1 ? raw : raw > 1 && raw <= 100 ? raw / 100 : 0;
+  } else if (totalInput > 0 && cacheRead > 0) {
+    value = cacheRead / totalInput;
+  }
+  return Math.round(Math.min(1, Math.max(0, value)) * 10000) / 10000;
+}
+
+/**
+ * 单轮口径的 Token 账单摘要（兼容新契约 `{ inputTokens, cacheReadTokens, outputTokens, reasoningTokens, totalTokens }`
+ * 与旧形态 `{ stepCount, totalInput, cacheRead, totalOutput, thinking, cacheHitRate }`）。
+ */
+function normalizeAgyTurnTokens(raw) {
+  if (!isPlainObject(raw)) return null;
+  const hasNewShape =
+    raw.inputTokens !== undefined ||
+    raw.cacheReadTokens !== undefined ||
+    raw.cacheWriteTokens !== undefined ||
+    raw.cachedReadTokens !== undefined ||
+    raw.cachedWriteTokens !== undefined ||
+    raw.outputTokens !== undefined ||
+    raw.reasoningTokens !== undefined;
+  let totalInput;
+  let cacheRead;
+  let cacheWrite;
+  let totalOutput;
+  let thinking;
+  if (hasNewShape && raw.totalInput === undefined) {
+    const nonCachedInput = coerceNonNegInt(raw.inputTokens, 0);
+    cacheRead = coerceNonNegInt(raw.cacheReadTokens ?? raw.cachedReadTokens, 0);
+    cacheWrite = coerceNonNegInt(raw.cacheWriteTokens ?? raw.cachedWriteTokens, 0);
+    totalInput = nonCachedInput + cacheRead + cacheWrite;
+    totalOutput = coerceNonNegInt(raw.outputTokens, 0);
+    thinking = coerceNonNegInt(raw.reasoningTokens ?? raw.thoughtTokens, 0);
+  } else {
+    totalInput = coerceNonNegInt(raw.totalInput, 0);
+    cacheRead = Math.min(coerceNonNegInt(raw.cacheRead, 0), totalInput);
+    cacheWrite = Math.min(coerceNonNegInt(raw.cacheWrite ?? raw.cacheWriteTokens, 0), totalInput);
+    totalOutput = coerceNonNegInt(raw.totalOutput, 0);
+    thinking = coerceNonNegInt(raw.thinking, 0);
+  }
+  const boundedCacheRead = Math.min(cacheRead, totalInput);
+  const boundedCacheWrite = Math.min(cacheWrite, Math.max(0, totalInput - boundedCacheRead));
+  const boundedThinking = Math.min(thinking, totalOutput);
+  return {
+    stepCount: coerceNonNegInt(raw.stepCount, hasNewShape ? 1 : 0),
+    totalInput,
+    cacheRead: boundedCacheRead,
+    cacheWrite: boundedCacheWrite,
+    totalOutput,
+    thinking: boundedThinking,
+    cacheHitRate: normalizeCacheHitRate(raw.cacheHitRate, boundedCacheRead, totalInput),
+  };
+}
+
+/**
+ * agy-acp 累计 Token 账单（JSON-safe）：从未产生过 usage 时为 null。
+ */
+function normalizeAgyUsage(raw) {
+  if (!isPlainObject(raw)) return null;
+  const totalInput = coerceNonNegInt(raw.totalInput, 0);
+  const cacheRead = Math.min(coerceNonNegInt(raw.cacheRead, 0), totalInput);
+  const cacheWrite = Math.min(
+    coerceNonNegInt(raw.cacheWrite ?? raw.cacheWriteTokens, 0),
+    Math.max(0, totalInput - cacheRead)
+  );
+  const totalOutput = coerceNonNegInt(raw.totalOutput, 0);
+  return {
+    turns: coerceNonNegInt(raw.turns, 0),
+    stepCount: coerceNonNegInt(raw.stepCount, 0),
+    totalInput,
+    cacheRead,
+    cacheWrite,
+    totalOutput,
+    thinking: Math.min(coerceNonNegInt(raw.thinking, 0), totalOutput),
+    cacheHitRate: normalizeCacheHitRate(raw.cacheHitRate, cacheRead, totalInput),
+    lastTurnTokens: normalizeAgyTurnTokens(raw.lastTurnTokens),
+  };
+}
+
 function normalizeMemberSnapshot(raw) {
   const killed = Boolean(raw?.killed || raw?.state === 'killed');
   const rawState = coerceString(raw?.state, 'waiting');
@@ -150,11 +273,21 @@ function normalizeMemberSnapshot(raw) {
     raw?.modelDisplay,
     provider && model ? `${provider}/${model}` : model || provider || 'default'
   );
+  const backend = coerceString(raw?.backend, 'dsh') || 'dsh';
   return {
     name: coerceString(raw?.name, ''),
     sessionId: coerceString(raw?.sessionId, ''),
     role: coerceString(raw?.role, 'worker'),
     addedBy: coerceString(raw?.addedBy, ''),
+    backend,
+    agyWorkerName: coerceString(raw?.agyWorkerName, ''),
+    agyMode: AGY_MODES.includes(raw?.agyMode) ? raw.agyMode : '',
+    agyContextReset: backend === AGY_BACKEND && raw?.agyContextReset === true,
+    agyNotice: killed
+      ? ''
+      : redactSensitiveText(coerceString(raw?.agyNotice, ''), { maxChars: 240 }),
+    agyLive: killed ? null : normalizeAgyLive(raw?.agyLive),
+    agyUsage: normalizeAgyUsage(raw?.agyUsage),
     provider,
     model,
     modelDisplay,
@@ -351,6 +484,7 @@ module.exports = {
   SWARM_SETTINGS_ID,
   SWARM_SETTINGS_NS,
   SWARM_SETTINGS_ID_LEGACY,
+  AGY_ACP_PLUGIN_NAME,
   SWARM_SERVICE_NAME,
   SWARM_TYPERT_PACKAGE,
   SWARM_RESOURCE_PROTOCOL,
@@ -360,6 +494,9 @@ module.exports = {
   SWARM_TABS,
   MEMBER_STATES,
   WORKSPACE_MODES,
+  AGY_BACKEND,
+  AGY_MODES,
+  AGY_LIVE_PHASES,
   SWARM_REMOTE,
   isValidSessionId,
   buildSwarmResourceUri,
@@ -367,6 +504,10 @@ module.exports = {
   createEmptySnapshot,
   normalizeSwarmSnapshot,
   normalizeMemberSnapshot,
+  normalizeAgyLive,
+  normalizeAgyUsage,
+  normalizeAgyTurnTokens,
+  normalizeCacheHitRate,
   isValidSwarmSnapshot,
   parseSwarmRequest,
   parseSwarmResult,

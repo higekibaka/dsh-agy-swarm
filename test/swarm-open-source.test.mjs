@@ -1,11 +1,11 @@
 /**
- * 开源发布版友好度与脱敏回归（纯原生 DSH 多智能体集群）。
+ * 开源发布版友好度、零泄漏与脱敏回归。
  *
- * 这一套只验证原生能力与对外文本的脱敏，覆盖：
- *   1. 提示词 / 工具 Schema 不含任何已移除外部队友后端的残留；
+ * 覆盖：
+ *   1. 未安装可选扩展 dsh-agy-acp 时零泄漏（提示词、默认模型清单、设置页保持纯原生）；
  *   2. lastError / activity / 错误回包的脱敏；
- *   3. 插件身份（包名、0.2.0 版本、无外部后端依赖、旧表单 id 只读兼容）；
- *   4. 仓库内不留个人路径与私有模型清单；
+ *   3. 插件身份（包名、0.3.0 版本、零硬依赖、patch 与设置页命名空间一致）；
+ *   4. 仓库内不留个人路径、私有模型清单与兄弟目录相对引用；
  *   5. 模型派发权限（Config / 纯函数 / 路由解析 / 目录 / 协议 / 设置页）。
  */
 
@@ -28,37 +28,38 @@ const { BoardStore } = require('../src/board-store.js');
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-/** 已删除的外部后端留下的可搜索标记：源码与测试里一律不得出现。 */
-const REMOVED_BACKEND_MARKERS = Object.freeze([
-  ['dsh', 'agy', 'acp'].join('-'),
-  ['mcp', 'bridge', 'server'].join('-'),
-  ['mcp', 'stdio', 'entry'].join('-'),
-  ['agy', 'mode'].join('_'),
-  ['agy', 'Live'].join(''),
-  ['agy', 'Usage'].join(''),
-  ['max', 'Agy'].join(''),
-]);
-
-test('提示词与工具 Schema 不含任何外部队友后端的残留', () => {
+test('未安装 dsh-agy-acp 时提示词零泄漏，启用后才按需拼接外部 ACP 说明', () => {
   const nativeSkill = prompts.COORDINATOR_SKILL_CONTENT;
-  assert.ok(!nativeSkill.includes(['agy', '/'].join('')), '协调员规范不得出现外部模型路由写法');
-  assert.ok(!nativeSkill.includes(['agy', 'mode'].join('_')), '协调员规范不得出现外部模式参数');
-  assert.ok(!nativeSkill.includes('外部 ACP'), '协调员规范不得提到外部队友');
-  assert.ok(!nativeSkill.includes(['maxConsecutive', 'PeerWakes'].join('')), '不再暴露熔断阈值参数');
+  assert.ok(!nativeSkill.includes('agy-acp/'), '纯原生协调员规范不得出现外部模型路由写法');
+  assert.ok(!nativeSkill.includes('agy/'), '纯原生协调员规范不得出现外部模型简写');
+  assert.ok(!nativeSkill.includes('agy_mode'), '纯原生协调员规范不得出现外部模式参数');
+  assert.ok(!nativeSkill.includes('外部 ACP'), '纯原生协调员规范不得提到外部队友');
   assert.ok(nativeSkill.includes('100% 实测全绿'), '内循环仍以实测全绿为收口条件');
 
-  // 协调员规范只有一套：不再按「是否安装扩展」动态拼接
+  // 默认（未安装扩展）：零泄漏
   assert.equal(prompts.buildCoordinatorSkillContent(), prompts.COORDINATOR_SKILL_CONTENT);
-  assert.equal(prompts.buildCoordinatorSkillInjection.length, 0, '注入入口不再接受可选后端开关');
+  assert.equal(prompts.buildCoordinatorSkillContent({ agyAcpAvailable: false }), prompts.COORDINATOR_SKILL_CONTENT);
 
-  const injection = prompts.buildCoordinatorSkillInjection({ sessionId: 's1' });
-  assert.ok(injection.includes('<skill_content name="swarm">'));
-  assert.ok(!injection.includes(['agy', '/'].join('')));
+  const injectionNative = prompts.buildCoordinatorSkillInjection({ sessionId: 's1' });
+  assert.ok(injectionNative.includes('<skill_content name="swarm">'));
+  assert.ok(!injectionNative.includes('agy-acp/'));
+  assert.ok(!injectionNative.includes('agy_mode'));
 
-  const worker = prompts.buildWorkerSystemPrompt({ memberName: 'w', coordinatorSessionId: 'c' });
-  assert.ok(!worker.includes(['agy', '/'].join('')), 'Worker 简报不得提外部模型路由');
-  assert.ok(!worker.includes('7b.'), '不再注入 7b 外部队友条目');
-  assert.ok(!worker.includes(['agy', 'Acp', 'Available'].join('')), '不再有可选后端开关参数');
+  const workerNative = prompts.buildWorkerSystemPrompt({ memberName: 'w', coordinatorSessionId: 'c' });
+  assert.ok(!workerNative.includes('agy-acp/'), '未装扩展时 Worker 简报不得提外部模型路由');
+  assert.ok(!workerNative.includes('7b.'), '未装扩展时不得注入 7b 外部队友条目');
+
+  // 显式开启（宿主已挂载 ctx.agyAcp）：按需追加
+  const withAgy = prompts.buildCoordinatorSkillContent({ agyAcpAvailable: true });
+  assert.ok(withAgy.includes('agy-acp/<model>'));
+  assert.ok(withAgy.includes('dsh_swarm_bridge'));
+  const workerWithAgy = prompts.buildWorkerSystemPrompt({
+    memberName: 'w',
+    coordinatorSessionId: 'c',
+    agyAcpAvailable: true,
+  });
+  assert.ok(workerWithAgy.includes('7b.'));
+  assert.ok(workerWithAgy.includes('agy-acp/<model>'));
 });
 
 test('redactSensitiveText：凭据、Token、授权头与个人主目录路径一律脱敏并限长', () => {
@@ -94,7 +95,7 @@ test('成员 error/activity 写入点都经过脱敏', () => {
   assert.match(indexSource, /activity: redactActivityText\(/, 'activity 写入必须脱敏');
 });
 
-test('插件身份：清单 0.2.1、无外部后端依赖、patch 与设置页命名空间一致', () => {
+test('插件身份：清单 0.3.0、零硬耦合依赖、patch 与设置页命名空间一致', () => {
   assert.equal(protocol.PLUGIN_ID, 'dsh-agy-swarm');
   assert.equal(protocol.SWARM_SETTINGS_ID, 'dsh-agy-swarm');
   assert.equal(protocol.SWARM_SETTINGS_NS, 'settings.dshAgySwarm');
@@ -103,36 +104,30 @@ test('插件身份：清单 0.2.1、无外部后端依赖、patch 与设置页�
 
   const pkg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'package.json'), 'utf8'));
   assert.equal(pkg.name, 'dsh-agy-swarm');
-  assert.equal(pkg.version, '0.2.1', '版本号必须升级为 0.2.1');
+  assert.equal(pkg.version, '0.3.0', '版本号必须升级为 0.3.0');
   assert.equal(pkg.private, undefined, '公开发布版不得保留 private');
   assert.equal(pkg.license, 'MIT');
   assert.equal(pkg.author, 'higekibaka');
   assert.match(pkg.repository.url, /dsh-agy-swarm/);
   assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.includes('multi-agent'));
-  assert.ok(!pkg.keywords.includes('acp'), '关键词不得再保留 acp');
 
-  // a) 不再声明任何外部队友后端依赖（peer / optional peer / 任何 dependencies 段）
-  const externalPkg = ['dsh', 'agy', 'acp'].join('-');
+  // 零硬耦合：不把可选扩展写进 dependencies / peerDependencies
   for (const section of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
     const block = pkg[section];
     if (!block) continue;
-    assert.equal(block[externalPkg], undefined, section + ' 不得包含 ' + externalPkg);
+    assert.equal(block['dsh-agy-acp'], undefined, section + ' 不得硬依赖 dsh-agy-acp');
   }
-  assert.equal(pkg.peerDependenciesMeta[externalPkg], undefined, 'peerDependenciesMeta 不得包含 ' + externalPkg);
-  const removedExportA = './' + ['mcp', 'bridge', 'server'].join('-');
-  const removedExportB = './' + ['mcp', 'stdio', 'entry'].join('-');
-  assert.equal(pkg.exports[removedExportA], undefined, '不再导出本地 MCP 桥');
-  assert.equal(pkg.exports[removedExportB], undefined, '不再导出 MCP stdio 入口');
+  assert.equal(pkg.peerDependenciesMeta['dsh-agy-acp'], undefined, 'peerDependenciesMeta 不得硬声明 dsh-agy-acp');
+  assert.equal(pkg.exports['./mcp-bridge-server'], './src/mcp-bridge-server.js');
+  assert.equal(pkg.exports['./mcp-stdio-entry'], './src/mcp-stdio-entry.js');
   for (const dep of ['@deepseek-ai/cordis', '@deepseek-ai/dsh-tools', 'react']) {
     assert.equal(pkg.peerDependenciesMeta[dep].optional, true, dep + ' must be an optional peer');
   }
   assert.ok(pkg.files.includes('docs') && pkg.files.includes('LICENSE'));
 
-  // 测试脚本只跑两个原生套件
-  assert.equal(pkg.scripts['test:acp-integration'], undefined, '不再保留 ACP 集成脚本');
-  assert.match(pkg.scripts.test, /test\/swarm\.test\.mjs test\/swarm-open-source\.test\.mjs/);
-  assert.ok(!pkg.scripts.check.includes(['mcp', 'bridge', 'server'].join('-')), 'check 脚本不得再检查已删文件');
-  assert.ok(!pkg.scripts.check.includes(['mcp', 'stdio', 'entry'].join('-')));
+  assert.match(pkg.scripts.test, /test\/swarm\.test\.mjs test\/swarm-open-source\.test\.mjs test\/swarm-agy-acp\.test\.mjs/);
+  assert.ok(pkg.scripts.check.includes('src/mcp-bridge-server.js'));
+  assert.ok(pkg.scripts.check.includes('src/mcp-stdio-entry.js'));
   assert.ok(!pkg.scripts.check.includes('.tmp-tools'));
 
   const patch = fs.readFileSync(path.join(PLUGIN_ROOT, 'cordis.patch.yml'), 'utf8');
@@ -142,7 +137,6 @@ test('插件身份：清单 0.2.1、无外部后端依赖、patch 与设置页�
   const client = fs.readFileSync(path.join(PLUGIN_ROOT, 'client.js'), 'utf8');
   assert.ok(client.includes("const SWARM_SETTINGS_ID = 'dsh-agy-swarm';"));
   assert.ok(client.includes("const SWARM_SETTINGS_ID_LEGACY = 'local-dsh-swarm';"));
-  // 宿主 configForms.get() 永远返回 controller，所以兼容旧表只能靠 whileServed 的 served 集合
   assert.ok(client.includes('pickSettingsId'), '必须按 served 命名空间挑选表单 id');
   assert.ok(client.includes('served.has(SWARM_SETTINGS_ID_LEGACY)'), '必须识别旧命名空间');
   assert.ok(!/configForms\.get\([^)]*\)\s*\|\|/.test(client), '不得用 get() 的返回值探测表单是否存在（永不为空）');
@@ -150,7 +144,7 @@ test('插件身份：清单 0.2.1、无外部后端依赖、patch 与设置页�
   assert.equal(swarm.__testOnlyPluginId || protocol.PLUGIN_ID, 'dsh-agy-swarm');
 });
 
-test('createSwarmTools：工具 Schema 通用，且不再含外部模式字段（b）', () => {
+test('createSwarmTools：工具 Schema 中立通用、支持可选 agy_mode 且保留 deferLoading', () => {
   const controller = Object.create(swarm.SwarmHostController.prototype);
   controller.config = {};
   controller.ctx = null;
@@ -161,19 +155,15 @@ test('createSwarmTools：工具 Schema 通用，且不再含外部模式字段�
   const swarmTool = list.find((t) => (t && t.name === 'swarm') || (t && t.tool && t.tool.name === 'swarm'));
   assert.ok(swarmTool, '必须构建出 swarm 工具');
   const properties = swarmTool.parameters?.properties || {};
-  assert.equal(
-    Object.prototype.hasOwnProperty.call(properties, ['agy', 'mode'].join('_')),
-    false,
-    'swarm 参数表不得再有外部模式字段'
+  assert.deepEqual(
+    properties.agy_mode?.enum,
+    ['plan', 'accept-edits', 'auto', 'default'],
+    'swarm 参数表必须声明可选 agy_mode 枚举'
   );
 
   const serialized = JSON.stringify(list);
-  for (const marker of REMOVED_BACKEND_MARKERS) {
-    assert.ok(!serialized.includes(marker), '工具 Schema 不得出现已移除标记：' + marker);
-  }
-  assert.ok(!serialized.includes(['agy', '/'].join('')), '工具 schema 不得出现外部模型路由示例');
-  assert.ok(!serialized.includes('Antigravity'), '工具 schema 不得提外部 CLI');
-  assert.ok(!serialized.includes('optional extensions'), 'model 说明不再暗示可选扩展条目');
+  assert.ok(!serialized.includes('agy/'), '工具 schema 不得出现私有模型路由示例');
+  assert.ok(!serialized.includes('Antigravity'), '工具 schema 保持开源中立');
 
   const toolText = JSON.stringify(swarmTool);
   assert.ok(toolText.includes('configured in this DSH installation'), 'model 说明必须保持 DSH 通用路由表述');
@@ -194,13 +184,14 @@ test('仓库文本不留个人路径、私有模型清单与兄弟目录引用�
     ['DeepSeek', 'Harness'].join(''),
     ['parkour', '3d'].join(''),
     '@' + 'local' + '/' + 'dsh-swarm',
-    '@' + 'local' + '/' + ['dsh', 'agy', 'acp'].join('-'),
     'deepseek' + '-account',
     'openai' + '-codex-fast',
     'google' + '-antigravity',
     'google' + '-vertex-argon',
     ['agy', 'argon'].join('/'),
     ['agy', 'sonnet'].join('/'),
+    'gemini-' + '4-neon',
+    'claude-' + 'opus-5-5',
     'gpt-' + 'oss',
     'deepseek' + '-v4-pro',
     ['..', '..', ['dsh', 'agy', 'acp'].join('-')].join('/'),
@@ -280,76 +271,55 @@ test('存储层与协议层兜底脱敏：任何写入通道都不会把凭据�
   }
 });
 
-test('旧版落盘 JSON 含已移除后端字段时不崩、不改写、归一化为原生成员', () => {
+test('落盘 JSON 含外部 agy-acp 字段时冷重启安全归一化且清空瞬态 agyLive', () => {
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-swarm-legacy-'));
   try {
     const coordId = 'coord-legacy';
     const store = new BoardStore(coordId, { baseDir });
     store.ensureCoordinator({ provider: 'vendor', model: 'model-a' });
     store.registerMember({ name: 'helper', sessionId: 'sess-helper' });
-    // 释放写者锁，避免下面的重新打开被「并发双写者」保护拒绝
     store.releaseWriterLock();
 
-    // 旧字段名在测试里也用拼接方式构造：仓库文本因此不含已移除概念的字面量。
-    const legacyField = {
-      backend: 'backend',
-      session: ['agy', 'Session', 'Id'].join(''),
-      worker: ['agy', 'Worker', 'Name'].join(''),
-      mode: ['agy', 'Mode'].join(''),
-      fullAccess: ['agy', 'FullAccess'].join(''),
-      accessMode: ['agy', 'AccessMode'].join(''),
-      live: ['agy', 'Live'].join(''),
-      usage: ['agy', 'Usage'].join(''),
-    };
-    const legacyCounterField = {
-      epoch: 'activationEpoch',
-      count: 'activationCount',
-      peerWakes: 'consecutivePeerWakes',
-      circuit: 'circuitBreakNotified',
-    };
-
-    // 手工写入一份 0.1.x 形态的 state.json：带外部后端标记与若干遗留字段
     const stateFile = path.join(baseDir, coordId, 'state.json');
     const raw = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     Object.assign(raw.members[1], {
-      [legacyField.backend]: ['agy', 'acp'].join('-'),
-      [legacyField.session]: 'legacy-session',
-      [legacyField.worker]: 'legacy-worker',
-      [legacyField.mode]: 'plan',
-      [legacyField.fullAccess]: false,
-      [legacyField.accessMode]: 'read-only',
-      [legacyField.live]: { runId: 'r1', phase: 'prompt', pid: 42, activity: 'working' },
-      [legacyField.usage]: {
+      backend: 'agy-acp',
+      agySessionId: 'persisted-acp-session',
+      agyWorkerName: 'helper-12345678',
+      agyMode: 'plan',
+      agyFullAccess: false,
+      agyAccessMode: 'read-only',
+      agyLive: { runId: 'r1', phase: 'prompt', pid: 42, activity: 'working' },
+      agyUsage: {
         turns: 3,
+        stepCount: 5,
         totalInput: 100,
         cacheRead: 10,
         totalOutput: 20,
-        thinking: 0,
+        thinking: 4,
         cacheHitRate: 0.1,
       },
-      [legacyCounterField.epoch]: 4,
-      [legacyCounterField.count]: 5,
-      [legacyCounterField.peerWakes]: 2,
-      [legacyCounterField.circuit]: true,
+      activationEpoch: 4,
+      activationCount: 5,
     });
     fs.writeFileSync(stateFile, JSON.stringify(raw, null, 2));
 
     const reopened = new BoardStore(coordId, { baseDir });
     const member = reopened.getMember('helper');
-    assert.ok(member, '旧成员必须仍可读取');
-    assert.equal(member.name, 'helper');
-    for (const key of [...Object.values(legacyField), ...Object.values(legacyCounterField)]) {
-      assert.equal(Object.prototype.hasOwnProperty.call(member, key), false, '已移除字段必须被丢弃：' + key);
-    }
+    assert.ok(member, '成员必须仍可读取');
+    assert.equal(member.backend, 'agy-acp');
+    assert.equal(member.agySessionId, 'persisted-acp-session');
+    assert.equal(member.agyMode, 'plan');
+    assert.equal(member.agyLive, null, '冷重启后瞬态 agyLive 必须归零');
+    assert.equal(member.agyUsage.turns, 3, '累计 agyUsage 必须保留');
 
-    // 快照推流同样不含这些字段
     const snapshot = reopened.toSnapshot();
     const snapMember = snapshot.members.find((m) => m.name === 'helper');
     assert.ok(snapMember);
-    assert.equal(Object.prototype.hasOwnProperty.call(snapMember, legacyField.backend), false);
-    assert.equal(Object.prototype.hasOwnProperty.call(snapMember, legacyField.live), false);
+    assert.equal(snapMember.backend, 'agy-acp');
+    assert.equal(snapMember.agyLive, null);
+    assert.equal(snapMember.agyUsage.totalInput, 100);
 
-    // 反序列化 + 再落盘都不抛错
     assert.doesNotThrow(() => reopened.updateMemberRuntimeState('sess-helper', { state: 'waiting' }));
   } finally {
     fs.rmSync(baseDir, { recursive: true, force: true });
@@ -671,14 +641,14 @@ test('c) provider 判定以 llm.listProviders() 为准：已注册 provider 的�
     await cleanupHarness(filteredCatalog);
   }
 
-  // (4) 未注册 provider：即使模型目录整体为空也必须稳定拒绝
+  // (4) 未注册 provider：即使模型目录整体为空也必须稳定拒绝；未装 dsh-agy-acp 时 agy 路由也当场明确报错
   const unknownProvider = createProviderHarness({ providers: ['native'], modelsByProvider: {} });
   try {
     assert.deepEqual(await unknownProvider.controller.listAvailableModels(), [], '目录整体为空');
     await assert.rejects(
       () => unknownProvider.controller.resolveRequestedModel(removedRoute),
-      (err) => /未配置 provider/.test(err.message) && err.message.includes('agy'),
-      '已移除的后端 provider 必须被稳定拒绝（空目录下也不漏网）'
+      (err) => /dsh-agy-acp/.test(err.message),
+      '未装 dsh-agy-acp 时 agy 路由必须当场明确报错提示安装'
     );
     await assert.rejects(
       () => unknownProvider.controller.resolveRequestedModel('no-such-provider/model-x'),
@@ -1331,13 +1301,15 @@ test('设置页：宿主 { ok: true, value } 信封必须先解包，否则报 m
     },
   };
   const settings = [];
+  const registeredSlotNames = [];
   const ctx = {
     slots: {
       inject(name, cb) {
         return cb();
       },
       register(spec, comp) {
-        if (spec.name === 'settings.section') settings.push({ spec, comp });
+        registeredSlotNames.push(spec.name);
+        if (spec.name === 'plugins.bundle.config') settings.push({ spec, comp });
         return () => {};
       },
     },
@@ -1373,6 +1345,18 @@ test('设置页：宿主 { ok: true, value } 信封必须先解包，否则报 m
   const plugin = new clientMod.SwarmClientPlugin(ctx, { React: mockReact });
   try {
     assert.equal(settings.length, 1, '设置页必须挂载');
+    assert.equal(
+      registeredSlotNames.includes('settings.section'),
+      false,
+      '设置面板已迁入插件详情页，不得再占用左侧全局设置栏'
+    );
+    assert.equal(settings[0].spec.key, clientMod.SWARM_SETTINGS_ID, 'keyed slot 的 key 必须等于包名');
+    // 宿主只传 { view: 'page' }：包装组件必须用闭包补齐 form / t / loadModels
+    const hostElement = settings[0].comp({ view: 'page' });
+    assert.equal(typeof hostElement.type, 'function', '包装组件必须渲染真实设置面板');
+    assert.ok(hostElement.props.form && typeof hostElement.props.form.getSnapshot === 'function');
+    assert.equal(typeof hostElement.props.t, 'function');
+    assert.equal(typeof hostElement.props.loadModels, 'function');
     const injected = settings[0].spec.inject();
     assert.equal(typeof injected.loadModels, 'function');
     const list = await injected.loadModels();

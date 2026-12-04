@@ -21,8 +21,11 @@ const crypto = require('node:crypto');
 const {
   MEMBER_STATES,
   WORKSPACE_MODES,
+  AGY_MODES,
   createEmptySnapshot,
   normalizeSwarmSnapshot,
+  normalizeAgyLive,
+  normalizeAgyUsage,
 } = require('./protocol.js');
 
 const RESERVED_NAMES = new Set(['all', 'coordinator']);
@@ -174,38 +177,36 @@ function isMonitorRoleOrName(name, role) {
   return name === 'monitor' || /^monitor-\d+$/.test(String(name || ''));
 }
 
-/**
- * 0.1.x 落盘数据里已移除的「外部队友后端」字段前缀。
- *
- * 刻意用前缀匹配而不是逐个枚举字面量：旧 JSON 中的后端标记、外部会话 ID、
- * 实时阶段、用量账单与熔断计数都会被统一丢弃，但已删除的概念不会被重新写进源码。
- */
-const LEGACY_MEMBER_FIELD_PREFIXES = Object.freeze([
-  'agy',
-  'activation',
-  'consecutive',
-  'circuit',
-]);
+const MEMBER_BACKENDS = Object.freeze(['dsh', 'agy-acp']);
+
+function nonNegInt(value, fallback = 0) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+}
 
 /**
- * 反序列化旧成员时丢弃已移除的后端字段。
- *
- * 既不会进入内存成员对象，也不会被下一次 `_persistState` 写回磁盘；
- * 旧成员因此被归一化成普通原生 DSH 成员，读旧会话历史绝不抛错。
+ * 规范化成员的后端与可选 agy-acp 相关持久字段。
+ * DSH 原生成员也带上 backend:'dsh' 与零值字段，读写两端形状一致。
  */
-function stripLegacyMemberFields(member) {
-  if (!member || typeof member !== 'object') return member;
-  for (const key of Object.keys(member)) {
-    if (key === 'backend') {
-      delete member[key];
-      continue;
-    }
-    const lower = key.toLowerCase();
-    if (LEGACY_MEMBER_FIELD_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
-      delete member[key];
-    }
-  }
-  return member;
+function normalizeAgyMemberFields(raw = {}) {
+  const backend = MEMBER_BACKENDS.includes(raw.backend) ? raw.backend : 'dsh';
+  return {
+    backend,
+    agySessionId:
+      typeof raw.agySessionId === 'string' && raw.agySessionId ? raw.agySessionId : null,
+    agyWorkerName: typeof raw.agyWorkerName === 'string' ? raw.agyWorkerName : '',
+    agyMode: AGY_MODES.includes(raw.agyMode) ? raw.agyMode : backend === 'agy-acp' ? 'plan' : '',
+    agyFullAccess: backend === 'agy-acp' && raw.agyFullAccess === true,
+    agyAccessMode: typeof raw.agyAccessMode === 'string' ? raw.agyAccessMode : '',
+    agyContextReset: backend === 'agy-acp' && raw.agyContextReset === true,
+    agyNotice:
+      backend === 'agy-acp' && typeof raw.agyNotice === 'string'
+        ? redactSensitiveText(raw.agyNotice, { maxChars: 240 })
+        : '',
+    activationEpoch: nonNegInt(raw.activationEpoch, 0),
+    activationCount: nonNegInt(raw.activationCount, 0),
+    agyLive: backend === 'agy-acp' ? normalizeAgyLive(raw.agyLive) : null,
+    agyUsage: backend === 'agy-acp' ? normalizeAgyUsage(raw.agyUsage) : null,
+  };
 }
 
 function validateMemberBaseName(name) {
@@ -758,24 +759,23 @@ class BoardStore {
           ? loaded.channels
           : this.state.channels,
       members: Array.isArray(loaded.members)
-        ? loaded.members.map((m) =>
-            stripLegacyMemberFields({
-              ...m,
-              state:
-                m.killed || m.state === 'killed'
-                  ? 'killed'
-                  : m.role === 'coordinator' && !isDone
-                    ? 'waiting'
-                    : 'stopped',
-              activity: '',
-              waitFor:
-                m.killed || isDone || !Array.isArray(m.waitFor)
-                  ? []
-                  : m.waitFor.filter((item) => typeof item === 'string' && item.length > 0),
-              pendingWakeup: m.killed || isDone ? false : Boolean(m.pendingWakeup),
-              pendingModelSync: m.killed ? false : Boolean(m.pendingModelSync),
-            })
-          )
+        ? loaded.members.map((m) => ({
+            ...m,
+            state:
+              m.killed || m.state === 'killed'
+                ? 'killed'
+                : m.role === 'coordinator' && !isDone
+                  ? 'waiting'
+                  : 'stopped',
+            activity: '',
+            waitFor:
+              m.killed || isDone || !Array.isArray(m.waitFor)
+                ? []
+                : m.waitFor.filter((item) => typeof item === 'string' && item.length > 0),
+            pendingWakeup: m.killed || isDone ? false : Boolean(m.pendingWakeup),
+            pendingModelSync: m.killed ? false : Boolean(m.pendingModelSync),
+            ...normalizeAgyMemberFields({ ...m, agyLive: null }),
+          }))
         : [],
     };
   }
@@ -937,9 +937,13 @@ class BoardStore {
     fs.mkdirSync(this.dir, { recursive: true });
     let prevSize = 0;
     try {
-      prevSize = fs.existsSync(this.boardFile) ? fs.statSync(this.boardFile).size : 0;
-    } catch {
-      prevSize = 0;
+      prevSize = fs.statSync(this.boardFile).size;
+    } catch (statErr) {
+      if (statErr && statErr.code === 'ENOENT') {
+        prevSize = 0;
+      } else {
+        throw statErr;
+      }
     }
     try {
       fs.appendFileSync(this.boardFile, JSON.stringify(record) + '\n', 'utf8');
@@ -1186,6 +1190,12 @@ class BoardStore {
     channels = [],
     delegationDepth = 0,
     agentPreset = '',
+    backend = 'dsh',
+    agySessionId = null,
+    agyWorkerName = '',
+    agyMode = '',
+    agyFullAccess = false,
+    agyAccessMode = '',
   }) {
     this._ensureWriter();
     const cleanName = validateMemberBaseName(name);
@@ -1263,6 +1273,14 @@ class BoardStore {
       lastPostTime: '',
       pendingWakeup: false,
       pendingModelSync: false,
+      ...normalizeAgyMemberFields({
+        backend,
+        agySessionId,
+        agyWorkerName,
+        agyMode,
+        agyFullAccess,
+        agyAccessMode,
+      }),
     };
     this.state.members.push(member);
     if (this.state.done && resolvedRole !== 'monitor') {
@@ -1285,6 +1303,9 @@ class BoardStore {
     target.killed = true;
     target.state = 'killed';
     target.activity = '';
+    target.agyLive = null;
+    target.agyContextReset = false;
+    target.agyNotice = '';
     target.waitFor = [];
     target.pendingWakeup = false;
     target.pendingModelSync = false;
@@ -1407,6 +1428,96 @@ class BoardStore {
     }
     if (changed) {
       this._persistState();
+    }
+    return member;
+  }
+
+  /**
+   * 更新 agy-acp 成员的持久字段（会话续聊 ID、激活代次、实时阶段与累计账单）。
+   * 只接受白名单字段，绝不触碰 state / killed 等生命周期字段。
+   */
+  updateMemberAgyState(sessionId, patch = {}) {
+    if (!this.lockHeld) this._loadIfPresent();
+    const precheck = this.getMemberBySessionId(sessionId);
+    if (!precheck) return null;
+    this._ensureWriter();
+    const member = this.getMemberBySessionId(sessionId);
+    if (!member) return null;
+    let changed = false;
+    const assign = (key, value) => {
+      if (member[key] !== value) {
+        member[key] = value;
+        changed = true;
+      }
+    };
+    const assignJson = (key, value) => {
+      if (JSON.stringify(member[key] ?? null) === JSON.stringify(value ?? null)) return;
+      member[key] = value;
+      changed = true;
+    };
+    if (patch.agySessionId !== undefined) {
+      assign(
+        'agySessionId',
+        typeof patch.agySessionId === 'string' && patch.agySessionId ? patch.agySessionId : null
+      );
+    }
+    if (typeof patch.agyWorkerName === 'string') assign('agyWorkerName', patch.agyWorkerName);
+    if (patch.agyMode !== undefined && AGY_MODES.includes(patch.agyMode)) {
+      assign('agyMode', patch.agyMode);
+    }
+    if (patch.agyFullAccess !== undefined) assign('agyFullAccess', patch.agyFullAccess === true);
+    if (typeof patch.agyAccessMode === 'string') assign('agyAccessMode', patch.agyAccessMode);
+    if (patch.agyContextReset !== undefined && member.backend === 'agy-acp') {
+      assign('agyContextReset', patch.agyContextReset === true);
+    }
+    if (patch.agyNotice !== undefined && member.backend === 'agy-acp') {
+      assign(
+        'agyNotice',
+        typeof patch.agyNotice === 'string' ? redactSensitiveText(patch.agyNotice, { maxChars: 240 }) : ''
+      );
+    }
+    for (const key of ['activationEpoch', 'activationCount']) {
+      if (patch[key] !== undefined) assign(key, nonNegInt(patch[key], member[key] || 0));
+    }
+    if (patch.agyLive !== undefined && member.backend === 'agy-acp') {
+      assignJson('agyLive', normalizeAgyLive(patch.agyLive));
+    }
+    if (patch.agyUsage !== undefined && member.backend === 'agy-acp') {
+      assignJson('agyUsage', normalizeAgyUsage(patch.agyUsage));
+    }
+    if (changed) this._persistState();
+    return member;
+  }
+
+  /**
+   * 仅更新内存瞬态运行进度并推送快照流（`watchSwarm`），**绝不写盘 `state.json`**。
+   * 专用于高频 `onProgress` 回调，避免思考/工具流式 chunk 触发同步磁盘写盘风暴。
+   */
+  updateMemberLiveTransient(sessionId, patch = {}) {
+    if (this.closed) return null;
+    const member = this.getMemberBySessionId(sessionId);
+    if (!member || member.killed) return null;
+    let changed = false;
+    if (patch.agyLive !== undefined && member.backend === 'agy-acp') {
+      const normalized = normalizeAgyLive(patch.agyLive);
+      if (JSON.stringify(member.agyLive ?? null) !== JSON.stringify(normalized ?? null)) {
+        member.agyLive = normalized;
+        changed = true;
+      }
+    }
+    if (patch.activity !== undefined) {
+      const nextActivity =
+        typeof patch.activity === 'string'
+          ? redactSensitiveText(patch.activity, { maxChars: 240 })
+          : '';
+      if (member.activity !== nextActivity) {
+        member.activity = nextActivity;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.state.updatedAt = Date.now();
+      this._notify();
     }
     return member;
   }
@@ -1914,7 +2025,9 @@ class BoardStore {
       member.state = fallbackState;
     }
     member.activity = '';
-    if (errMsg !== undefined) member.lastError = String(errMsg || '');
+    if (errMsg !== undefined) {
+      member.lastError = redactSensitiveText(String(errMsg || ''), { maxChars: 400 });
+    }
     this._persistState();
     return member;
   }
@@ -2003,6 +2116,18 @@ class BoardStore {
           last_post_time: m.lastPostTime || '',
           pending_wakeup: Boolean(m.pendingWakeup),
           pending_model_sync: Boolean(m.pendingModelSync),
+          ...(m.backend === 'agy-acp'
+            ? {
+                backend: 'agy-acp',
+                ...(m.agyWorkerName ? { agy_worker: m.agyWorkerName } : {}),
+                agy_mode: m.agyMode || 'plan',
+                activation_count: m.activationCount || 0,
+                ...(m.agyContextReset === true ? { context_reset: true } : {}),
+                ...(m.agyNotice ? { notice: m.agyNotice } : {}),
+                ...(normalizeAgyLive(m.agyLive) ? { agy_live: normalizeAgyLive(m.agyLive) } : {}),
+                ...(normalizeAgyUsage(m.agyUsage) ? { agy_usage: normalizeAgyUsage(m.agyUsage) } : {}),
+              }
+            : {}),
           ...(m.activity ? { activity: m.activity } : {}),
           ...(m.lastError ? { last_error: m.lastError } : {}),
         })),
@@ -2270,8 +2395,9 @@ module.exports = {
   parseMessageDoorbells,
   isMonitorRoleOrName,
   isDonePost,
-  LEGACY_MEMBER_FIELD_PREFIXES,
-  stripLegacyMemberFields,
+  MEMBER_BACKENDS,
+  AGY_MODES,
+  normalizeAgyMemberFields,
   BoardStore,
   SwarmStoreManager,
 };

@@ -20,6 +20,7 @@
 
 const path = require('node:path');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 
 const {
   PLUGIN_ID,
@@ -28,27 +29,36 @@ const {
   SWARM_METHODS,
   SWARM_REMOTE,
   WORKSPACE_MODES,
+  AGY_BACKEND,
+  AGY_MODES,
   buildSwarmResourceUri,
   parseSwarmRequest,
   parseSwarmModelsRequest,
   parseSwarmModelsResult,
+  normalizeAgyLive,
+  normalizeAgyUsage,
+  normalizeAgyTurnTokens,
 } = require('./src/protocol.js');
 
 const {
   expandAddSpecs,
   isMonitorRoleOrName,
+  parseMessageDoorbells,
   SwarmStoreManager,
 } = require('./src/board-store.js');
 
 const {
   COORDINATOR_SKILL_CONTENT,
   MONITOR_SKILL_CONTENT,
+  buildCoordinatorSkillContent,
   buildWorkerSystemPrompt,
+  buildAgyWorkerPromptEnvelope,
   buildCoordinatorSkillInjection,
 } = require('./src/prompts.js');
 
 const runtime = require('./runtime.js');
 const { redactSensitiveText } = require('./src/redaction.js');
+const { SwarmMcpBridgeServer, MAX_POSTS_PER_TURN } = require('./src/mcp-bridge-server.js');
 /** Maximum Swarm delegation depth (host root = 0, first child = 1). */
 const MAX_SWARM_DELEGATION_DEPTH = 4;
 /** Hard bounds for scheduled monitor delays (setTimeout/setInterval range). */
@@ -87,6 +97,28 @@ function normalizeWorkspaceMode(raw) {
   }
   return value;
 }
+
+/* ------------------------------------------------------------------ */
+/* 可选外部 ACP 队友后端（软探测 ctx.get('agyAcp')，零耦合）             */
+/* ------------------------------------------------------------------ */
+
+/** Swarm 专属 Stdio MCP 桥服务名（在 AGY ACP 中工具名形如 mcp_dsh_swarm_bridge_post_message）。 */
+const SWARM_MCP_SERVER_NAME = 'dsh_swarm_bridge';
+const AGY_WORKER_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const MCP_STDIO_ENTRY = path.join(__dirname, 'src', 'mcp-stdio-entry.js');
+const AGY_PROGRESS_THROTTLE_MS = 500;
+const AGY_AUTO_ARCHIVE_TAG = '[自动归档 · 未显式调用 post_message]';
+const AGY_EMPTY_TURN_MESSAGE = 'agy 本轮未调用 post_message 且未输出任何文本';
+const AGY_RESUME_RESET_NOTICE = 'ACP 历史会话未能恢复，已以新会话继续';
+/** 宿主自带 Node 运行时相对安装根的片段（绝对路径由 process.resourcesPath / execPath 现算）。 */
+const NODE_RUNTIME_RELATIVE_DIRS = Object.freeze([
+  'resources',
+  'runtime',
+  'primary-runtime',
+  'dependencies',
+  'node',
+  'bin',
+]);
 
 /* ------------------------------------------------------------------ */
 /* Config（Standard Schema + .volatile() 热更新）                        */
@@ -279,7 +311,13 @@ function modelRuleKeys(candidate) {
   if (typeof candidate === 'string') {
     push(candidate);
     const slash = candidate.indexOf('/');
-    if (slash > 0 && slash < candidate.length - 1) push(candidate.slice(slash + 1));
+    if (slash > 0 && slash < candidate.length - 1) {
+      const prefix = candidate.slice(0, slash).trim().toLowerCase();
+      const rest = candidate.slice(slash + 1).trim();
+      push(rest);
+      if (prefix === 'agy' && rest) push(`agy-acp/${rest}`);
+      if (prefix === 'agy-acp' && rest) push(`agy/${rest}`);
+    }
     return [...keys];
   }
   if (candidate && typeof candidate === 'object') {
@@ -288,7 +326,12 @@ function modelRuleKeys(candidate) {
     push(candidate.key);
     push(candidate.modelDisplay);
     push(candidate.requested);
-    if (provider && model) push(`${provider}/${model}`);
+    if (provider && model) {
+      push(`${provider}/${model}`);
+      const lowerProvider = provider.toLowerCase();
+      if (lowerProvider === 'agy-acp') push(`agy/${model}`);
+      else if (lowerProvider === 'agy') push(`agy-acp/${model}`);
+    }
     push(model);
     if (provider && !model) push(provider);
   }
@@ -371,6 +414,599 @@ function assertSwarmModelAllowed(config, candidate, options = {}) {
     );
   }
   throw new Error(`Swarm 拒绝派发模型 ${label}：${reason}。${remedy}`);
+}
+
+/**
+ * agy-acp 轮次阶段 → 面板文案。
+ * 同时覆盖 dsh-agy-acp 的 onProgress phase（starting/thinking/tool/responding/...）
+ * 与传统 ACP 阶段（queued/spawn/initialize/resume/load/new/configure/prompt/...）。
+ */
+const AGY_PHASE_LABELS = Object.freeze({
+  queued: '排队等待 agy 执行槽位',
+  starting: 'agy 轮次启动中',
+  spawn: 'agy 进程启动中',
+  spawning: 'agy 进程启动中',
+  initialize: 'agy ACP 握手',
+  initializing: 'agy ACP 握手',
+  resume: '恢复 agy 会话',
+  new: '创建 agy 会话',
+  creating_session: '创建 agy 会话',
+  load: '加载 agy 会话',
+  loading_session: '加载 agy 会话',
+  configure: '应用模型与模式',
+  configuring: '应用模型与模式',
+  thinking: 'agy 思考中',
+  tool: 'agy 工具执行中',
+  awaiting_permission: '等待权限裁决',
+  responding: 'agy 生成中',
+  prompt: 'agy 生成中',
+  prompting: 'agy 生成中',
+  cancelling: '正在取消本轮',
+  stopping: '正在停止本轮',
+});
+
+function pickAgyPid(progress) {
+  for (const value of [progress?.pid, progress?.processPid, progress?.workerPid]) {
+    if (Number.isSafeInteger(value) && value > 0) return value;
+  }
+  return 0;
+}
+
+/** 归一化 dsh-agy-acp 的 `onProgress(live)` 载荷为 JSON-safe `agyLive`。 */
+function describeAgyProgress(progress) {
+  if (!progress || typeof progress !== 'object') return null;
+  const phase = typeof progress.phase === 'string' ? progress.phase.slice(0, 32) : '';
+  if (!phase) return null;
+  const rawActivity =
+    typeof progress.activity === 'string' && progress.activity
+      ? progress.activity
+      : AGY_PHASE_LABELS[phase] || 'agy ' + phase;
+  const activity = redactSensitiveText(rawActivity, { maxChars: 240 });
+  return {
+    runId: typeof progress.runId === 'string' ? progress.runId.slice(0, 64) : '',
+    phase,
+    pid: pickAgyPid(progress),
+    activity,
+  };
+}
+
+/** 从单轮返回值提取 `turnUsageSummary` → `lastTurnTokens`（兼容新旧字段口径）。 */
+function extractAgyTurnUsage(result) {
+  if (!result || typeof result !== 'object') return null;
+  const summary = result.turnUsageSummary;
+  if (!summary || typeof summary !== 'object' || Array.isArray(summary)) return null;
+  return normalizeAgyTurnTokens(summary);
+}
+
+/** 累计账单：`turns + 1` 并累加各计数字段，命中率按累计 `cacheRead / totalInput` 重算。 */
+function mergeAgyUsage(previous, lastTurnTokens) {
+  const base = normalizeAgyUsage(previous) || {
+    turns: 0,
+    stepCount: 0,
+    totalInput: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalOutput: 0,
+    thinking: 0,
+    cacheHitRate: 0,
+    lastTurnTokens: null,
+  };
+  return normalizeAgyUsage({
+    turns: base.turns + 1,
+    stepCount: base.stepCount + lastTurnTokens.stepCount,
+    totalInput: base.totalInput + lastTurnTokens.totalInput,
+    cacheRead: base.cacheRead + lastTurnTokens.cacheRead,
+    cacheWrite: (base.cacheWrite || 0) + (lastTurnTokens.cacheWrite || 0),
+    totalOutput: base.totalOutput + lastTurnTokens.totalOutput,
+    thinking: base.thinking + lastTurnTokens.thinking,
+    lastTurnTokens,
+  });
+}
+
+/** 精确允许自动放行的两个留言板桥工具名（禁止宽泛前缀与实例后缀匹配）。 */
+const SWARM_BRIDGE_AUTO_APPROVE_TOOLS = Object.freeze([
+  `mcp_${SWARM_MCP_SERVER_NAME}_read_board`,
+  `mcp_${SWARM_MCP_SERVER_NAME}_post_message`,
+]);
+const SWARM_BRIDGE_AUTO_APPROVE_SET = new Set(SWARM_BRIDGE_AUTO_APPROVE_TOOLS);
+
+/** `agy acp` 会把自己挂载的 MCP 调用包装成通用工具名，真实服务/工具名放在参数里。 */
+const ACP_MCP_WRAPPER_TOOL = 'call_mcp_tool';
+const BRIDGE_SERVER_FIELDS = Object.freeze(['ServerName', 'serverName', 'server_name']);
+const BRIDGE_TOOL_FIELDS = Object.freeze(['ToolName', 'toolName', 'tool_name']);
+/** 留言板桥暴露的全部工具名（与 `src/mcp-bridge-server.js` 的 BRIDGE_TOOLS 保持一致）。 */
+const SWARM_BRIDGE_TOOL_NAMES = Object.freeze(['read_board', 'post_message']);
+const SWARM_BRIDGE_TOOL_NAME_SET = new Set(SWARM_BRIDGE_TOOL_NAMES);
+
+/**
+ * 归一化一个可能的 MCP 参数槽位（`args` / `rawInput`）。
+ *
+ * @param {unknown} raw 原始槽位值
+ * @returns {object | null | false} 普通对象=有效；null=该槽位未提供（仅 undefined/null）；false=非法（含空串）
+ */
+function normalizeWrappedMcpPayload(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === 'string') {
+    // 空串 / 纯空白字符串是“已提供但不可解析”的坏值，必须整次 fail-closed，
+    // 不能当成未提供而让另一来源独自放行（见 #15 修订）。
+    if (raw.trim() === '') return false;
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : false;
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) return false;
+  return raw;
+}
+
+/**
+ * 收集一个 payload 中所有已定义别名字段的字符串值。
+ *
+ * @param {object} payload 参数对象
+ * @param {readonly string[]} fields 别名键
+ * @returns {string[] | null} 字符串数组；null 表示出现非字符串/空串
+ */
+function collectBridgeFieldValues(payload, fields) {
+  const values = [];
+  for (const field of fields) {
+    if (!Object.prototype.hasOwnProperty.call(payload, field)) continue;
+    const value = payload[field];
+    if (value === undefined) continue;
+    if (typeof value !== 'string' || value === '') return null;
+    values.push(value);
+  }
+  return values;
+}
+
+/**
+ * 判断工具名是否属于本回合挂载的留言板桥。
+ *
+ * 两种形态都接受，其余一律拒绝（fail-closed）：
+ * 1. 直连名：精确等于 `mcp_dsh_swarm_bridge_read_board` / `mcp_dsh_swarm_bridge_post_message`，
+ *    任何前缀相近或带实例后缀的名字（`mcp_dsh_swarm_bridge_evil`、`mcp_dsh_swarm_bridge_<hash>_read_board`）都不放行；
+ * 2. 包装名：`call_mcp_tool` 且 `args` / `rawInput` 中解析出的服务名精确等于 `dsh_swarm_bridge`、
+ *    工具名精确属于 `read_board` / `post_message`；双源冲突、同对象别名冲突、非法 JSON、
+ *    任一侧非字符串都判该次调用不可信并拒绝。
+ *
+ * @param {unknown} name ACP 上报的工具名
+ * @param {unknown} [toolCall] ACP 上报的 toolCall 载荷
+ * @returns {boolean} 是否可以自动放行
+ */
+function isSwarmBridgeToolName(name, toolCall) {
+  if (typeof name !== 'string' || name === '') return false;
+  if (SWARM_BRIDGE_AUTO_APPROVE_SET.has(name)) return true;
+  if (name !== ACP_MCP_WRAPPER_TOOL) return false;
+  if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return false;
+
+  const payloads = [];
+  for (const raw of [toolCall.args, toolCall.rawInput]) {
+    const payload = normalizeWrappedMcpPayload(raw);
+    if (payload === false) return false;
+    if (payload === null) continue;
+    payloads.push(payload);
+  }
+  if (payloads.length === 0) return false;
+
+  const servers = new Set();
+  const tools = new Set();
+  for (const payload of payloads) {
+    const serverValues = collectBridgeFieldValues(payload, BRIDGE_SERVER_FIELDS);
+    if (serverValues === null) return false;
+    const toolValues = collectBridgeFieldValues(payload, BRIDGE_TOOL_FIELDS);
+    if (toolValues === null) return false;
+    for (const value of serverValues) servers.add(value);
+    for (const value of toolValues) tools.add(value);
+  }
+  if (servers.size !== 1 || tools.size !== 1) return false;
+  const [serverName] = servers;
+  const [toolName] = tools;
+  return serverName === SWARM_MCP_SERVER_NAME && SWARM_BRIDGE_TOOL_NAME_SET.has(toolName);
+}
+
+/** `agy`、`agy/…`、`agy-acp`、`agy-acp/…`（大小写不敏感）路由到可选外部 ACP 后端。 */
+function isAgyModelSpec(raw) {
+  if (typeof raw !== 'string') return false;
+  const lower = raw.trim().toLowerCase();
+  return (
+    lower === 'agy' ||
+    lower === 'agy-acp' ||
+    lower.startsWith('agy/') ||
+    lower.startsWith('agy-acp/')
+  );
+}
+
+/** 判断 `{ provider, model }` 路由对象是否指向外部 `agy-acp` 后端。 */
+function isAgyModelRoute(route) {
+  if (!route || typeof route !== 'object') return false;
+  const provider = typeof route.provider === 'string' ? route.provider.trim().toLowerCase() : '';
+  return provider === 'agy-acp' || provider === 'agy';
+}
+
+/** 取 `agy/<spec>` 或 `agy-acp/<spec>` 的 `<spec>` 部分；裸写返回 ''。 */
+function agySubSpec(raw) {
+  const clean = String(raw ?? '').trim();
+  const slash = clean.indexOf('/');
+  return slash >= 0 ? clean.slice(slash + 1).trim() : '';
+}
+
+/** agy Worker 标识：`<slug20>-<sha8>`，满足 `/^[a-z][a-z0-9-]{0,31}$/` 且跨 swarm 唯一。 */
+function makeAgyWorkerName(memberName, coordinatorSessionId, memberSessionId) {
+  let slug = String(memberName ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!/^[a-z]/.test(slug)) slug = 'm' + slug;
+  slug = slug.slice(0, 20).replace(/-+$/g, '') || 'm';
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${coordinatorSessionId}\u0000${memberName}\u0000${memberSessionId}`)
+    .digest('hex')
+    .slice(0, 8);
+  const name = `${slug}-${digest}`;
+  if (!AGY_WORKER_NAME_RE.test(name)) {
+    throw new Error(`无法为成员 "${memberName}" 生成合法的 agy Worker 名（${name}）`);
+  }
+  return name;
+}
+
+const KNOWN_NON_PLAN_MODES = Object.freeze([
+  'default',
+  'normal',
+  'off',
+  'inactive',
+  'accept-edits',
+  'auto',
+]);
+
+/**
+ * 解释 planMode 服务返回的状态快照。
+ *
+ * 真实宿主（`@deepseek-ai/dsh-plan-mode` → `PlanModeController.get(agent)`）返回
+ * `{ active: boolean, pending?: boolean }`；部分承载端还会带 `mode` 字符串。
+ * 这里只把「明确的布尔值」与「已知的 mode 字符串」当作结论，其余一律返回
+ * `undefined` 交给上层 fail-closed，绝不因为 `mode: null` / `active: undefined`
+ * 这类空值把普通会话误判成 Plan。
+ *
+ * @param {unknown} state 服务返回值
+ * @returns {boolean | undefined} true=Plan，false=非 Plan，undefined=无法判定
+ */
+function interpretPlanModeState(state) {
+  if (typeof state === 'boolean') return state;
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return undefined;
+  const boolKeys = ['active', 'pending', 'selected', 'enabled'];
+  let hasExplicitBool = false;
+  for (const key of boolKeys) {
+    if (typeof state[key] === 'boolean') {
+      hasExplicitBool = true;
+      if (state[key] === true) return true;
+    }
+  }
+  let hasValidNonPlanMode = false;
+  if (typeof state.mode === 'string' && state.mode.trim() !== '') {
+    const lowerMode = state.mode.trim().toLowerCase();
+    if (lowerMode === 'plan') return true;
+    if (!KNOWN_NON_PLAN_MODES.includes(lowerMode)) return undefined;
+    hasValidNonPlanMode = true;
+  }
+  if (hasExplicitBool || hasValidNonPlanMode) return false;
+  return undefined;
+}
+
+/**
+ * 读取调用方（父会话）的 Plan 状态（严格 fail-closed）。
+ *
+ * 取值顺序：`get(agent)`（宿主真实签名）→ `get(agent.session)`（兼容把 Session
+ * 当参数的历史/替身签名）→ `selectedActive(session)` + `loggedActive(session)`
+ * 组合判定 → `isActive(session || agent)`。任何抛错、服务缺失、无法判定形状都
+ * 退回 `true`，绝不放宽权限。
+ *
+ * @param {object} ctx 插件上下文
+ * @param {object} agent 触发本次调用的 Agent
+ * @returns {boolean} 调用方是否处于 Plan
+ */
+function readCallerPlanMode(ctx, agent) {
+  let svc = null;
+  try {
+    if (agent?.ctx && typeof agent.ctx.get === 'function') {
+      svc = agent.ctx.get('planMode');
+    } else if (agent?.ctx?.planMode) {
+      svc = agent.ctx.planMode;
+    }
+  } catch {
+    return true;
+  }
+  if (!svc) {
+    try {
+      if (ctx && typeof ctx.get === 'function') {
+        svc = ctx.get('planMode');
+      } else if (ctx?.planMode) {
+        svc = ctx.planMode;
+      }
+    } catch {
+      return true;
+    }
+  }
+  if (!svc || typeof svc !== 'object') return true;
+
+  const session = agent && typeof agent === 'object' ? agent.session : undefined;
+  const readBoolean = (fn) => {
+    try {
+      const result = fn();
+      return typeof result === 'boolean' ? result : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  try {
+    if (typeof svc.get === 'function') {
+      let state;
+      let failed = false;
+      try {
+        state = svc.get(agent);
+      } catch {
+        failed = true;
+      }
+      if (failed && session !== undefined) {
+        try {
+          state = svc.get(session);
+          failed = false;
+        } catch {
+          failed = true;
+        }
+      }
+      if (!failed) {
+        const verdict = interpretPlanModeState(state);
+        if (verdict !== undefined) return verdict;
+      }
+    }
+
+    // 宿主 PlanModeController 的两个方法都接收 Session：组合判定比 get() 更贴近真值。
+    if (session !== undefined) {
+      const hasSelected = typeof svc.selectedActive === 'function';
+      const hasLogged = typeof svc.loggedActive === 'function';
+      const expected = (hasSelected ? 1 : 0) + (hasLogged ? 1 : 0);
+      if (expected > 0) {
+        const selected = hasSelected ? readBoolean(() => svc.selectedActive(session)) : undefined;
+        const logged = hasLogged ? readBoolean(() => svc.loggedActive(session)) : undefined;
+        if (selected === true || logged === true) return true;
+        // 只有“所有存在的方法都明确给出布尔”时才能判非 Plan；
+        // 任一方法抛错/返回非布尔都视为未能确认，继续 fail-closed，绝不当成非 Plan。
+        if (selected !== undefined || logged !== undefined) {
+          const provided = [selected, logged].filter((value) => value !== undefined);
+          if (provided.length === expected) return false;
+        }
+      }
+    }
+
+    if (typeof svc.isActive === 'function') {
+      const res = readBoolean(() => svc.isActive(session !== undefined ? session : agent));
+      if (res !== undefined) return res;
+    }
+
+    if (typeof svc.selectedActive === 'function' && session === undefined) {
+      const res = readBoolean(() => svc.selectedActive(agent));
+      if (res !== undefined) return res;
+    }
+    if (typeof svc.loggedActive === 'function' && session === undefined) {
+      const res = readBoolean(() => svc.loggedActive(agent));
+      if (res !== undefined) return res;
+    }
+  } catch {
+    return true;
+  }
+  return true;
+}
+
+const SANDBOX_RANK = Object.freeze({ 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 });
+
+/**
+ * 根据父会话策略推导外部 agy-acp 运行模式与权限夹逼。
+ * - 父会话处于 Plan 或只读沙盒（read-only）：显式传写模式（accept-edits / auto）直接报错；否则强制 plan + read-only；
+ * - 父会话为 workspace-write：禁止 auto（越权报错）；默认 accept-edits；
+ * - 父会话为 danger-full-access：支持 plan / accept-edits / auto / default。
+ */
+function resolveAgyPolicy({ sandboxMode, planMode = false, requestedMode } = {}) {
+  const requested =
+    typeof requestedMode === 'string' && requestedMode.trim() ? requestedMode.trim() : null;
+  if (requested && !AGY_MODES.includes(requested)) {
+    throw new Error(`不支持的 agy_mode "${requested}"：仅支持 ${AGY_MODES.join(' | ')}`);
+  }
+  const effectiveSandbox =
+    typeof sandboxMode === 'string' && Object.hasOwn(SANDBOX_RANK, sandboxMode)
+      ? sandboxMode
+      : 'read-only';
+  const restricted = planMode === true || effectiveSandbox === 'read-only';
+  if (restricted) {
+    if (requested === 'accept-edits' || requested === 'auto') {
+      throw new Error(
+        `父会话${planMode ? '处于 Plan 模式' : '是只读沙盒（read-only）'}，禁止以 agy_mode:"${requested}" 拉起外部 ACP 成员（越权）；请改用 agy_mode:"plan"`
+      );
+    }
+    return {
+      mode: 'plan',
+      fullAccess: false,
+      accessMode: 'read-only',
+      parentSandboxMode: effectiveSandbox,
+    };
+  }
+  if (effectiveSandbox === 'workspace-write' && requested === 'auto') {
+    throw new Error(
+      '父会话是工作区写入沙盒（workspace-write），禁止以 agy_mode:"auto" 拉起外部 ACP 成员（越权）；请改用 agy_mode:"accept-edits" 或 "plan"'
+    );
+  }
+  const mode = requested ?? 'accept-edits';
+  const fullAccess = effectiveSandbox === 'danger-full-access' && mode !== 'plan';
+  return {
+    mode,
+    fullAccess,
+    accessMode:
+      mode === 'plan'
+        ? 'read-only'
+        : fullAccess
+          ? 'danger-full-access'
+          : effectiveSandbox === 'danger-full-access'
+            ? 'workspace-write'
+            : effectiveSandbox,
+    parentSandboxMode: effectiveSandbox,
+  };
+}
+
+/** 外部 agy 路径专用：严格读取父会话有效沙盒模式（fail-closed，绝不静默放宽）。 */
+function readStrictSandboxMode(ctx, agent) {
+  let svc = null;
+  try {
+    svc = agent?.ctx?.get?.('sandboxPolicy') ?? agent?.ctx?.sandboxPolicy ?? null;
+  } catch {
+    svc = null;
+  }
+  if (!svc) {
+    try {
+      svc = ctx?.get?.('sandboxPolicy') ?? ctx?.sandboxPolicy ?? null;
+    } catch {
+      svc = null;
+    }
+  }
+  if (!svc || typeof svc.resolve !== 'function') {
+    throw new Error(
+      '宿主未提供 sandboxPolicy 服务，无法确认父会话文件边界：拒绝启动外部 agy-acp 成员（不静默放宽为 workspace-write）'
+    );
+  }
+  let resolved;
+  try {
+    resolved = svc.resolve({ session: agent?.session });
+  } catch (err) {
+    throw new Error(
+      `解析父会话 sandboxPolicy 失败：${extractErrorMessage(err)}；拒绝启动外部 agy-acp 成员`
+    );
+  }
+  let mode = resolved && typeof resolved.mode === 'string' ? resolved.mode.trim() : '';
+  if (!Object.hasOwn(SANDBOX_RANK, mode)) {
+    throw new Error(
+      `sandboxPolicy.resolve() 未返回已知有效 mode（收到 "${String(resolved?.mode ?? '')}"）：拒绝启动外部 agy-acp 成员`
+    );
+  }
+  if (typeof svc.overrideOf === 'function') {
+    let override;
+    try {
+      override = svc.overrideOf(agent?.session);
+    } catch (err) {
+      throw new Error(
+        `读取父会话 sandboxPolicy.overrideOf() 失败：${extractErrorMessage(err)}；拒绝启动外部 agy-acp 成员`
+      );
+    }
+    if (override !== undefined && override !== null && override !== '') {
+      const cleanOverride = typeof override === 'string' ? override.trim() : '';
+      if (!Object.hasOwn(SANDBOX_RANK, cleanOverride)) {
+        throw new Error(
+          `sandboxPolicy.overrideOf() 返回未知 mode "${String(override)}"：拒绝启动外部 agy-acp 成员`
+        );
+      }
+      mode = cleanOverride;
+    }
+  }
+  return mode;
+}
+
+/** 把成员持久化权限与父会话「当前」策略取更严格的交集（只收紧、绝不提权）。 */
+function clampAgyTurnPolicy(persisted, live) {
+  let mode = AGY_MODES.includes(persisted?.agyMode) ? persisted.agyMode : 'plan';
+  let accessMode =
+    typeof persisted?.agyAccessMode === 'string' && Object.hasOwn(SANDBOX_RANK, persisted.agyAccessMode)
+      ? persisted.agyAccessMode
+      : mode === 'plan'
+        ? 'read-only'
+        : 'workspace-write';
+  let fullAccess = persisted?.agyFullAccess === true && mode !== 'plan' && accessMode === 'danger-full-access';
+  if (live) {
+    const liveMode = Object.hasOwn(SANDBOX_RANK, live.sandboxMode) ? live.sandboxMode : 'read-only';
+    if (live.planMode === true || liveMode === 'read-only') {
+      mode = 'plan';
+      fullAccess = false;
+      accessMode = 'read-only';
+    } else {
+      if (liveMode !== 'danger-full-access') fullAccess = false;
+      if (SANDBOX_RANK[accessMode] > SANDBOX_RANK[liveMode]) accessMode = liveMode;
+      if (!fullAccess && accessMode === 'danger-full-access') accessMode = 'workspace-write';
+    }
+  }
+  // workspace-write 沙盒下禁止 auto，自动夹逼到 accept-edits。
+  if (accessMode === 'workspace-write' && mode === 'auto') {
+    mode = 'accept-edits';
+  }
+  if (mode === 'plan' || accessMode === 'read-only') {
+    mode = 'plan';
+    fullAccess = false;
+    accessMode = 'read-only';
+  }
+  return { mode, planMode: mode === 'plan', fullAccess, accessMode, live: Boolean(live) };
+}
+
+/** 解析可用于拉起 Stdio MCP 子进程的纯 Node 可执行文件（Electron 下避开 Electron 本体）。 */
+async function resolveNodeExecutable(options = {}) {
+  const execPath = options.execPath ?? process.execPath;
+  const versions = options.versions ?? process.versions;
+  const platform = options.platform ?? process.platform;
+  const resourcesPath = options.resourcesPath ?? process.resourcesPath;
+  const existsSync = typeof options.existsSync === 'function' ? options.existsSync : fs.existsSync;
+  const subprocess = options.subprocess ?? null;
+  const safeExists = (p) => {
+    try {
+      return Boolean(p) && existsSync(p);
+    } catch {
+      return false;
+    }
+  };
+  if (!versions?.electron && safeExists(execPath)) return execPath;
+  const exe = platform === 'win32' ? 'node.exe' : 'node';
+  const installRoots = [];
+  const pushRoot = (value) => {
+    if (typeof value !== 'string' || !value) return;
+    const resolved = path.resolve(value);
+    if (!installRoots.includes(resolved)) installRoots.push(resolved);
+  };
+  if (typeof resourcesPath === 'string' && resourcesPath) {
+    pushRoot(path.dirname(path.resolve(resourcesPath)));
+    pushRoot(path.resolve(resourcesPath));
+  }
+  const execDir = execPath ? path.dirname(String(execPath)) : '';
+  if (execDir) pushRoot(execDir);
+  const candidates = [];
+  for (const root of installRoots) {
+    for (const candidate of [
+      path.resolve(root, ...NODE_RUNTIME_RELATIVE_DIRS, exe),
+      path.resolve(root, 'runtime', 'primary-runtime', 'dependencies', 'node', 'bin', exe),
+      path.resolve(root, 'node_modules', '.bin', exe),
+    ]) {
+      if (!candidates.includes(candidate)) candidates.push(candidate);
+    }
+  }
+  for (const candidate of candidates) {
+    if (safeExists(candidate)) return candidate;
+  }
+  if (subprocess && typeof subprocess.resolveExecutable === 'function') {
+    try {
+      const resolved = await subprocess.resolveExecutable('node');
+      if (typeof resolved === 'string' && resolved) return resolved;
+    } catch {
+      // fall through
+    }
+  }
+  throw new Error(
+    '无法定位纯 Node 可执行文件以启动 Swarm MCP 桥（Electron 宿主下 process.execPath 不可用）'
+  );
+}
+
+/** 生成比文本内最长反引号串更长的围栏，防止归档正文中的 @ 触发误唤醒。 */
+function fenceAroundText(text) {
+  const runs = String(text).match(/`+/g) || [];
+  const longest = runs.reduce((max, run) => Math.max(max, run.length), 0);
+  const fence = '`'.repeat(Math.max(3, longest + 1));
+  return `${fence}text\n${text}\n${fence}`;
 }
 
 /**
@@ -653,6 +1289,56 @@ function redactActivityText(value, maxChars = 160) {
   return redactSensitiveText(value, { maxChars });
 }
 
+const MAX_AGY_DENIED_SUMMARY_ITEMS = 3;
+const MAX_AGY_DENIED_NAME_CHARS = 80;
+const MAX_AGY_DENIED_REASON_CHARS = 120;
+
+function collapseSingleLineText(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/** 将 `deniedActions` 整理为去重、限条数且脱敏的有界摘要。 */
+function formatAgyDeniedActionsSummary(rawActions) {
+  const list = Array.isArray(rawActions) ? rawActions : [];
+  if (list.length === 0) return '';
+  const uniqueEntries = [];
+  const seen = new Set();
+  let validCount = 0;
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const rawLabel =
+      collapseSingleLineText(item.name) || collapseSingleLineText(item.tool) || 'unknown';
+    const safeLabel = redactSensitiveText(rawLabel, { maxChars: MAX_AGY_DENIED_NAME_CHARS });
+    const rawReason = collapseSingleLineText(item.reason);
+    const safeReason = rawReason
+      ? redactSensitiveText(rawReason, { maxChars: MAX_AGY_DENIED_REASON_CHARS })
+      : '';
+    const entry = safeReason ? `${safeLabel} — ${safeReason}` : safeLabel;
+    validCount += 1;
+    if (!seen.has(entry)) {
+      seen.add(entry);
+      if (uniqueEntries.length < MAX_AGY_DENIED_SUMMARY_ITEMS) {
+        uniqueEntries.push(entry);
+      }
+    }
+  }
+  if (validCount === 0 || uniqueEntries.length === 0) return '';
+  const countTag = validCount > 1 ? ` ${validCount} 次` : '';
+  const moreTag = seen.size > uniqueEntries.length ? ' 等' : '';
+  return `本轮记录到权限拒绝${countTag}：${uniqueEntries.join('；')}${moreTag}`;
+}
+
+function formatAgyEmptyTurnError(result) {
+  const rawDenied = Array.isArray(result?.deniedActions)
+    ? result.deniedActions
+    : Array.isArray(result?.denied_actions)
+      ? result.denied_actions
+      : [];
+  const summary = formatAgyDeniedActionsSummary(rawDenied);
+  if (!summary) return AGY_EMPTY_TURN_MESSAGE;
+  return `${AGY_EMPTY_TURN_MESSAGE}（${summary}）`;
+}
+
 function parseToolArgumentsObject(raw) {
   if (!raw) return null;
   if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
@@ -755,7 +1441,9 @@ function readAgentModelRoute(agent) {
  */
 function readAgentCwd(ctx, agent) {
   if (!agent) return process.cwd();
-  const wd = ctx?.get?.('workingDirectory') || ctx?.workingDirectory;
+  const wd =
+    (typeof agent?.ctx?.get === 'function' ? agent.ctx.get('workingDirectory') : undefined) ??
+    (typeof ctx?.get === 'function' ? ctx.get('workingDirectory') : ctx?.workingDirectory);
   if (agent.session && wd && typeof wd.get === 'function') {
     return wd.get(agent.session);
   }
@@ -937,6 +1625,10 @@ class SwarmHostController {
     this.activeStreamWakers = new Set();
     /** Per-store member names reserved while an add is in flight. */
     this.creatingNames = new Map();
+    /** 惰性创建的 Swarm 专属 MCP Loopback 桥。 */
+    this.mcpBridge = null;
+    /** 运行中的 agy-acp 轮次（memberSessionId -> { epoch, promise, coordinatorSessionId, memberName, agyWorkerName, acpSessionId }）。 */
+    this.agyTurns = new Map();
     /** `/swarm <task>` 待注入上下文映射（messageId -> { sessionId, panelUri, graphUri, commandId }）。 */
     this.pendingCommandInjections = new Map();
     /** 轻量队列 ID 镜像（sessionId -> { 'next-turn': string[], 'next-step': string[] }），用于跟踪 QueueDock 编辑/移除。 */
@@ -954,6 +1646,7 @@ class SwarmHostController {
   async dispose() {
     if (this.disposed) {
       await Promise.allSettled([...this.inFlightOps]);
+      await this._closeMcpBridge();
       this.stores.dispose();
       return;
     }
@@ -971,6 +1664,20 @@ class SwarmHostController {
       }
     }
     this.memberAborts.clear();
+    // 吊销全部桥 Token，并通知 agyAcp 服务停止运行中的外部队友轮次。
+    try {
+      this.mcpBridge?.revokeAll();
+    } catch {
+      // ignore
+    }
+    const agySvc = this._getAgyService();
+    for (const turn of this.agyTurns.values()) {
+      try {
+        agySvc?.stopWorker?.(turn.agyWorkerName, turn.acpSessionId || undefined);
+      } catch {
+        // ignore
+      }
+    }
     for (const sessionId of [...this.monitorTasks.keys()]) {
       this._clearMonitorTasksForSession(sessionId);
     }
@@ -996,8 +1703,10 @@ class SwarmHostController {
         this.memberAborts.delete(sessionId);
       })
     );
+    this.agyTurns.clear();
     this.pendingCommandInjections.clear();
     this.pendingInboxMirrors.clear();
+    await this._closeMcpBridge();
     this.stores.dispose();
   }
 
@@ -1212,6 +1921,7 @@ class SwarmHostController {
       panelUri: matchedMeta.panelUri,
       graphUri: matchedMeta.graphUri,
       compact,
+      agyAcpAvailable: this._isAgyAcpAvailable(),
     });
 
     return createUserMessageCompat({
@@ -1222,6 +1932,16 @@ class SwarmHostController {
         form: 'instructions',
       },
     });
+  }
+
+  async _closeMcpBridge() {
+    const bridge = this.mcpBridge;
+    if (!bridge) return;
+    try {
+      await bridge.close();
+    } catch {
+      // ignore teardown errors
+    }
   }
 
   /** Cancel one live agent with a legal host AgentCancelCause. */
@@ -1423,7 +2143,7 @@ class SwarmHostController {
    * - `includeBlocked: true`（设置页 `getSwarmModels`）：保留全部条目并附带
    *   `{ allowed, blocked }` 标记，供勾选面板展示完整目录。
    */
-  async listAvailableModels({ includeBlocked = false } = {}) {
+  async listAvailableModels({ probeAgy = false, includeBlocked = false } = {}) {
     const results = [];
     const seen = new Set();
     const llm = this.ctx?.get?.('llm') || this.ctx?.llm;
@@ -1438,6 +2158,9 @@ class SwarmHostController {
       for (const item of providers) {
         const providerId = typeof item === 'string' ? item : item?.id || item?.provider;
         if (!providerId) continue;
+        // agy-acp / agy 路由绝不作为原生 DSH Worker 模型列出，统一由 _listAgyModelEntries 软探测接入。
+        const lowerPid = String(providerId).trim().toLowerCase();
+        if (lowerPid === 'agy-acp' || lowerPid === 'agy') continue;
         let models = [];
         try {
           if (typeof llm.listModels === 'function') {
@@ -1473,6 +2196,8 @@ class SwarmHostController {
             const provider = entry?.provider || '';
             const model = entry?.id || entry?.model || '';
             if (!provider || !model) continue;
+            const lowerPid = String(provider).trim().toLowerCase();
+            if (lowerPid === 'agy-acp' || lowerPid === 'agy') continue;
             const fullKey = `${provider}/${model}`;
             if (seen.has(fullKey)) continue;
             seen.add(fullKey);
@@ -1490,6 +2215,14 @@ class SwarmHostController {
       }
     }
 
+    // 软探测可选扩展 dsh-agy-acp：默认零子进程（peekModels），仅 probeAgy 时按需探测真实目录。
+    const agyEntries = await this._listAgyModelEntries({ probeAgy });
+    for (const entry of agyEntries) {
+      if (seen.has(entry.key)) continue;
+      seen.add(entry.key);
+      results.push(entry);
+    }
+
     const ranked = results.map((entry) => ({
       entry,
       state: describeModelRuleState(this.config, entry),
@@ -1505,21 +2238,156 @@ class SwarmHostController {
   }
 
   /**
-   * Typert `getSwarmModels` 的数据源：设置页专用，零子进程启动；
-   * 被禁条目保留并附带 `allowed` / `blocked` 标记。
+   * Typert `getSwarmModels` 的数据源：设置页专用，零子进程启动（probeAgy: false）；
+   * 被禁条目保留并附带 `allowed` / `blocked` 标记；若挂载了 dsh-agy-acp，同步返回 backend:'agy-acp' 条目。
    */
   async listSwarmModelsResult() {
-    const models = await this.listAvailableModels({ includeBlocked: true });
+    const models = await this.listAvailableModels({ probeAgy: false, includeBlocked: true });
     return {
       models: models.map((entry) => ({
         key: entry.key,
         provider: entry.provider,
         model: entry.model,
         name: entry.name,
-        backend: 'dsh',
+        backend: entry.backend || 'dsh',
         allowed: entry.allowed === true,
         blocked: entry.blocked === true,
       })),
+    };
+  }
+
+  /** agy-acp 模型条目（provider:"agy-acp"、key:"agy-acp/<id>"、backend:"agy-acp"）。 */
+  async _listAgyModelEntries({ probeAgy = false } = {}) {
+    const agySvc = this._getAgyService();
+    if (!agySvc || typeof agySvc.runDirectTurn !== 'function') return [];
+    let raw = null;
+    if (probeAgy && typeof agySvc.listModels === 'function') {
+      try {
+        raw = await agySvc.listModels({ probe: true });
+      } catch {
+        raw = null; // 探测失败降级回 peekModels，不阻断整体列表
+      }
+    }
+    if (!raw && typeof agySvc.peekModels === 'function') {
+      try {
+        raw = agySvc.peekModels();
+      } catch {
+        raw = null;
+      }
+    }
+    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.models) ? raw.models : [];
+    const seen = new Set();
+    const out = [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const modelId = String(item.id || item.value || '').trim();
+      if (!modelId || seen.has(modelId)) continue;
+      seen.add(modelId);
+      const displayName = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : modelId;
+      out.push({
+        provider: 'agy-acp',
+        model: modelId,
+        key: `agy-acp/${modelId}`,
+        name: displayName.startsWith('[AGY ACP]') ? displayName : `[AGY ACP] ${displayName}`,
+        description: '外部 Antigravity CLI（dsh-agy-acp）',
+        backend: AGY_BACKEND,
+      });
+    }
+    return out;
+  }
+
+  /** 可选扩展 dsh-agy-acp 是否可用（未安装时纯原生 Swarm 零泄漏）。 */
+  _isAgyAcpAvailable() {
+    const svc = this._getAgyService();
+    return Boolean(svc && typeof svc.runDirectTurn === 'function');
+  }
+
+  /** 读取 dsh-agy-acp 服务（软探测 ctx.get('agyAcp')，未挂载返回 null，绝不抛错）。 */
+  _getAgyService() {
+    if (this.config?.agyService) return this.config.agyService;
+    try {
+      const svc = this.ctx?.get?.('agyAcp');
+      if (svc) return svc;
+    } catch {
+      // Cordis 对未注入服务可能抛错：视为未启用
+    }
+    try {
+      return this.ctx?.agyAcp || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 解析 `agy-acp/<spec>` 或 `agy/<spec>`。
+   * 未挂载 `ctx.agyAcp` 时当场明确报错，绝不允许落入原生 DSH Worker 导致死锁。
+   */
+  _resolveAgyModel(requested) {
+    const clean = String(requested ?? '').trim();
+    const agySvc = this._getAgyService();
+    if (!agySvc || typeof agySvc.runDirectTurn !== 'function') {
+      throw new Error(
+        `当前宿主未安装或未启用 dsh-agy-acp 扩展（如 @local/dsh-agy-acp），无法使用外部 ACP 模型 "${clean}"；拒绝回落到原生 DSH Worker。`
+      );
+    }
+    if (typeof agySvc.normalizeModelSpec === 'function') {
+      let spec;
+      try {
+        spec = agySvc.normalizeModelSpec(clean);
+      } catch (err) {
+        throw new Error(`无法解析外部 ACP 模型 "${clean}"：${extractErrorMessage(err)}`);
+      }
+      if (!spec || typeof spec !== 'object') {
+        throw new Error(`无法解析外部 ACP 模型 "${clean}"：normalizeModelSpec 返回空结果`);
+      }
+      if (spec.ok === false) {
+        throw new Error(`无法解析外部 ACP 模型 "${clean}"：${spec.error || '未知模型'}`);
+      }
+      if (typeof spec.modelId === 'string' && spec.modelId.trim()) {
+        const modelId = spec.modelId.trim();
+        const canonicalKey =
+          typeof spec.canonicalKey === 'string' && spec.canonicalKey.trim()
+            ? spec.canonicalKey.trim()
+            : `agy-acp/${modelId}`;
+        return {
+          backend: AGY_BACKEND,
+          provider: 'agy-acp',
+          model: modelId,
+          reasoningEffort:
+            typeof spec.reasoningEffort === 'string'
+              ? spec.reasoningEffort
+              : typeof spec.effort === 'string'
+                ? spec.effort
+                : '',
+          modelDisplay: canonicalKey,
+          key: canonicalKey,
+        };
+      }
+      if (typeof spec.model === 'string' && spec.model.trim()) {
+        const modelId = spec.model.trim();
+        const canonicalKey = `agy-acp/${modelId}`;
+        return {
+          backend: AGY_BACKEND,
+          provider: 'agy-acp',
+          model: modelId,
+          reasoningEffort: typeof spec.effort === 'string' ? spec.effort : '',
+          modelDisplay: canonicalKey,
+          key: canonicalKey,
+        };
+      }
+      throw new Error(`无法解析外部 ACP 模型 "${clean}"：normalizeModelSpec 缺少 modelId`);
+    }
+    const sub = agySubSpec(clean);
+    if (!sub) {
+      throw new Error(`无法解析外部 ACP 模型 "${clean}"：缺少具体模型 ID`);
+    }
+    return {
+      backend: AGY_BACKEND,
+      provider: 'agy-acp',
+      model: sub,
+      reasoningEffort: '',
+      modelDisplay: `agy-acp/${sub}`,
+      key: `agy-acp/${sub}`,
     };
   }
 
@@ -1578,8 +2446,17 @@ class SwarmHostController {
   /** 原始路由解析（不含权限闸门）：仅供 `resolveRequestedModel` 与内部诊断使用。 */
   async _resolveRequestedModelRoute(requestedModel, fallbackRoute) {
     const clean = typeof requestedModel === 'string' ? requestedModel.trim() : '';
-    const nativeCatalog = async () => this.listAvailableModels();
+    // agy-acp / agy 路由优先且同步：未安装 dsh-agy-acp 时在此当场报错，绝不落入原生 DSH Worker。
+    if (clean && isAgyModelSpec(clean)) {
+      return this._resolveAgyModel(clean);
+    }
+    const nativeCatalog = async () =>
+      (await this.listAvailableModels()).filter((m) => m.backend !== AGY_BACKEND);
     if (!clean) {
+      if (isAgyModelRoute(fallbackRoute)) {
+        const inheritedSpec = fallbackRoute?.model ? `agy-acp/${fallbackRoute.model}` : 'agy-acp';
+        return this._resolveAgyModel(inheritedSpec);
+      }
       if (fallbackRoute?.provider && fallbackRoute?.model) {
         return {
           provider: fallbackRoute.provider,
@@ -1661,6 +2538,9 @@ class SwarmHostController {
     }
 
     if (fallbackRoute?.provider) {
+      if (isAgyModelRoute(fallbackRoute)) {
+        return this._resolveAgyModel(`agy-acp/${clean}`);
+      }
       return {
         provider: fallbackRoute.provider,
         model: clean,
@@ -1917,6 +2797,7 @@ class SwarmHostController {
       cwd: member.cwd,
       channels: member.channels,
       isMonitor: isMonitorRoleOrName(member.name, member.role),
+      agyAcpAvailable: this._isAgyAcpAvailable(),
     });
   }
 
@@ -2188,6 +3069,29 @@ class SwarmHostController {
   }
 
   async _deliverPromptToMember(store, member, text, senderSessionId, deliveryOptions = {}) {
+    // agy-acp 外部队友没有 DSH 会话：等待桥、策略与 Token 准备就绪并接受派发后即非阻塞返回，
+    // 派发前任一步失败直接抛错，避免 _wakeMember 过早 ackWakeDelivery。
+    if (member?.backend === AGY_BACKEND) {
+      const fresh = store.getMember(member.name);
+      if (
+        this.disposed ||
+        store.closed ||
+        !fresh ||
+        fresh.killed ||
+        this._isMemberAborted(member.sessionId)
+      ) {
+        throw new Error(`成员 "${member.name}" 在投递前已被取消（killed / disposed），拒绝投递`);
+      }
+      await this._startAgyMemberTurn(store, fresh, text, {
+        batch: deliveryOptions.batch,
+        triggerAuthor: deliveryOptions.triggerAuthor,
+        isInitial: deliveryOptions.isInitial === true,
+      });
+      return;
+    }
+    // 在 await 前捕获独立中止信号：即便 workspace/session-stop 期间删除了 memberAborts 条目，
+    // 已触发的 deliverySignal.aborted 依然可被精确检出，防止错发 followup。
+    const deliverySignal = this._memberAbort(member.sessionId).signal;
     const live = await this._ensureMemberLiveAgent(store, member);
     // The await above is a cancellation window. A kill (or controller dispose)
     // landing inside it must never be followed by a followup that reports
@@ -2198,6 +3102,7 @@ class SwarmHostController {
       store.closed ||
       !fresh ||
       fresh.killed ||
+      deliverySignal.aborted ||
       this._isMemberAborted(member.sessionId)
     ) {
       throw new Error(`成员 "${member.name}" 在投递前已被取消（killed / disposed），拒绝 followup`);
@@ -2209,7 +3114,7 @@ class SwarmHostController {
     store.updateMemberRuntimeState(member.sessionId, { state: 'working', lastError: '' });
   }
 
-  _formatWakeText(store, batch, stalledMembers = []) {
+  _formatWakeText(store, batch, stalledMembers = [], options = {}) {
     const formatted = batch
       .map((m) => {
         const chTag = m.channel && m.channel !== 'main' ? ' [#' + m.channel + ']' : '';
@@ -2227,6 +3132,13 @@ class SwarmHostController {
           stalledMembers.join(', ') +
           '] 已停止运行但尚未发布新留言（可能发生报错或提前休眠），请先调用 read_board{status: true} 检查成员状态。'
       );
+    }
+    if (options.agy === true) {
+      lines.push(
+        '',
+        '处理完毕后请调用 post_message（带 @收件人）汇报，然后直接结束本轮即可休眠（外部 ACP 队友无需 swarm_wait）。'
+      );
+      return lines.join('\n');
     }
     lines.push(
       '',
@@ -2306,11 +3218,16 @@ class SwarmHostController {
     if (!began) {
       return { name: member.name, woken: false, reason: 'no_new_messages' };
     }
+    const isAgy = member.backend === AGY_BACKEND;
     try {
       await this._deliverPromptToMember(
         store,
         member,
-        this._formatWakeText(store, began.batch, began.stalledMembers)
+        this._formatWakeText(store, began.batch, began.stalledMembers, { agy: isAgy }),
+        undefined,
+        isAgy
+          ? { batch: began.batch, triggerAuthor: this._pickTriggerAuthor(store, member, began.batch) }
+          : {}
       );
       store.ackWakeDelivery(member.name, began.maxSeq);
       return { name: member.name, woken: true, delivered_seq: began.maxSeq };
@@ -2368,8 +3285,10 @@ class SwarmHostController {
     if (action === 'models') {
       const callerRoute = readAgentModelRoute(exec?.agent);
       const showAll = Boolean(args?.all);
-      const allModels = await this.listAvailableModels();
-      const filtered = showAll ? allModels : allModels.slice(0, 24);
+      const allModels = await this.listAvailableModels({ probeAgy: showAll });
+      const nativeModels = allModels.filter((m) => m.backend !== AGY_BACKEND);
+      const agyModels = allModels.filter((m) => m.backend === AGY_BACKEND);
+      const filtered = showAll ? allModels : [...nativeModels.slice(0, 24), ...agyModels];
       return {
         current_model:
           callerRoute.provider && callerRoute.model
@@ -2423,6 +3342,9 @@ class SwarmHostController {
       const { member, alreadyKilled } = store.markMemberKilled(callerName, targetName);
       this._clearMonitorTasksForSession(member.sessionId);
       this._abortMember(member.sessionId, 'killed by swarm');
+      if (member.backend === AGY_BACKEND) {
+        this._stopAgyMember(store, member);
+      }
 
       const liveHandle = this.liveHandles.get(member.sessionId);
       const agentsSvc = this.ctx?.get?.('agents') || this.ctx?.agents;
@@ -2457,8 +3379,32 @@ class SwarmHostController {
       store.assertPermission(callerName, 'model', targetName);
 
       const callerRoute = readAgentModelRoute(callerAgent);
+      const targetRow = store.getMember(targetName);
+      const targetIsAgy = targetRow?.backend === AGY_BACKEND;
+      const requestedModelRaw = typeof args?.model === 'string' ? args.model.trim() : '';
+      const requestIsAgy =
+        isAgyModelSpec(requestedModelRaw) || (!requestedModelRaw && isAgyModelRoute(callerRoute));
+      if (targetIsAgy || requestIsAgy) {
+        return this._switchAgyMemberModel({
+          store,
+          callerName,
+          callerAgent,
+          callerRoute,
+          targetName,
+          targetRow,
+          targetIsAgy,
+          requestIsAgy,
+          args,
+        });
+      }
       const resolvedModel = await this.resolveRequestedModel(args?.model, callerRoute);
       const currentMember = store.getMember(targetName);
+      // 硬断言：原生 DSH 会话热切绝不允许落入 agy-acp 路由（防任何裸名/别名绕过）。
+      if (resolvedModel.backend === AGY_BACKEND || isAgyModelRoute(resolvedModel)) {
+        throw new Error(
+          `成员 "${currentMember.name}" 是 DSH 原生会话，不能切换到外部 ACP 模型 "${resolvedModel.modelDisplay}"（禁止 dsh ⇄ agy-acp 跨后端切换；请 kill 后重新 add）`
+        );
+      }
       const agentsSvc = this.ctx?.get?.('agents') || this.ctx?.agents;
       const targetAgent =
         (currentMember.sessionId === callerAgent?.id ? callerAgent : null) ||
@@ -2549,10 +3495,22 @@ class SwarmHostController {
       tasks: args.tasks,
     });
 
+    const callerRoute = readAgentModelRoute(callerAgent);
+    const coordMember = store.getMember('coordinator');
+    const fallbackRoute =
+      callerRoute.provider && callerRoute.model
+        ? callerRoute
+        : {
+            provider: coordMember?.provider || '',
+            model: coordMember?.model || '',
+            reasoningEffort: coordMember?.reasoningEffort || '',
+          };
+    const requestedModelRaw = typeof args.model === 'string' ? args.model.trim() : '';
+    const hintedAgy =
+      isAgyModelSpec(requestedModelRaw) ||
+      (!requestedModelRaw && isAgyModelRoute(fallbackRoute));
+
     const agentsSvc = this.ctx?.get?.('agents') || this.ctx?.agents;
-    if (!agentsSvc || typeof agentsSvc.create !== 'function') {
-      throw new Error('宿主未提供 ctx.agents.create，无法创建 Swarm Worker 会话');
-    }
     const coordAgent =
       (callerName === 'coordinator' ? callerAgent : null) || agentsSvc?.get?.(coordinatorSessionId);
 
@@ -2567,7 +3525,7 @@ class SwarmHostController {
         `Swarm 委派深度超限：调用方有效深度 ${parentDepth}，派生子成员后为 ${childDepth}，超过上限 ${MAX_SWARM_DELEGATION_DEPTH}`
       );
     }
-    const delegatedPolicies = captureDelegatedPolicyOverrides(creatorAgent);
+    const delegatedPolicies = hintedAgy ? null : captureDelegatedPolicyOverrides(creatorAgent);
     const presetsSvc = this.ctx?.get?.('agentPresets') || this.ctx?.agentPresets;
     const composedPreset = presetsSvc?.composedPreset?.(creatorAgent?.ctx);
     const memberPresetRaw = composedPreset ?? creatorAgent?.session?.header?.agentPreset;
@@ -2576,6 +3534,16 @@ class SwarmHostController {
     // Validate the workspace mode before any await: an unsupported mode must
     // never reach a model catalog call, let alone a worktree or child session.
     const requestedWorkspace = normalizeWorkspaceMode(args.workspace);
+    // 在第一个 await 之前同步捕获父会话沙盒与 Plan 状态（仅在最终落入外部 agy-acp 分支时消费）。
+    let capturedSandboxMode = null;
+    let capturedSandboxError = null;
+    try {
+      capturedSandboxMode = readStrictSandboxMode(this.ctx, creatorAgent);
+    } catch (err) {
+      capturedSandboxError = err;
+    }
+    const capturedPlanMode = readCallerPlanMode(this.ctx, creatorAgent);
+
     const reservedNames = [];
     try {
       for (const spec of specs) {
@@ -2590,17 +3558,10 @@ class SwarmHostController {
         reservedNames.push(spec.name);
       }
 
-      const callerRoute = readAgentModelRoute(callerAgent);
-      const coordMember = store.getMember('coordinator');
-      const fallbackRoute =
-        callerRoute.provider && callerRoute.model
-          ? callerRoute
-          : {
-              provider: coordMember?.provider || '',
-              model: coordMember?.model || '',
-              reasoningEffort: coordMember?.reasoningEffort || '',
-            };
+      // 统一先解析出唯一最终路由，再按最终 backend / provider 分支（杜绝裸名或别名绕过）。
       const resolvedModel = await this.resolveRequestedModel(args.model, fallbackRoute);
+      const isAgyTarget =
+        resolvedModel.backend === AGY_BACKEND || isAgyModelRoute(resolvedModel);
 
       // Cancellation gate: the model catalog await is a real window in which a
       // controller dispose (or kill) can land. Abort BEFORE allocating any
@@ -2609,9 +3570,47 @@ class SwarmHostController {
         throw new Error('Swarm 控制器已关闭，中止创建成员');
       }
 
+      let agyPolicy = null;
+      if (isAgyTarget) {
+        if (!this._isAgyAcpAvailable()) {
+          throw new Error(
+            `当前宿主未安装或未启用 dsh-agy-acp 扩展（如 @local/dsh-agy-acp），无法拉起外部 ACP 成员 "${resolvedModel.modelDisplay}"；拒绝回落到原生 DSH Worker。`
+          );
+        }
+        const forkRaw = typeof args.fork === 'string' ? args.fork.trim().toLowerCase() : args.fork;
+        if (forkRaw !== undefined && forkRaw !== null && forkRaw !== false && forkRaw !== '' && forkRaw !== 'false') {
+          throw new Error('agy-acp 外部成员不支持 fork（无法继承 DSH 会话历史），请去掉 fork 或改用 DSH 原生模型');
+        }
+        if (requestedWorkspace === 'share' && typeof this.config.workspacePrepare !== 'function') {
+          throw new Error('agy-acp 外部成员暂不支持 workspace:"share"（宿主 worktree 只能绑定 DSH 会话），请使用 inherit');
+        }
+        for (const spec of specs) {
+          if (isMonitorRoleOrName(spec.name)) {
+            throw new Error(
+              `agy-acp 外部成员不能担任 monitor（"${spec.name}" 需要 schedule / manage_task 宿主工具），请用 DSH 原生模型拉起 monitor`
+            );
+          }
+        }
+        if (capturedSandboxError) {
+          throw capturedSandboxError;
+        }
+        agyPolicy = resolveAgyPolicy({
+          sandboxMode: capturedSandboxMode,
+          planMode: capturedPlanMode,
+          requestedMode: args.agy_mode,
+        });
+      } else {
+        if (args.agy_mode !== undefined && args.agy_mode !== null && args.agy_mode !== '') {
+          throw new Error('agy_mode 仅对 model:"agy-acp/<model>"（或 agy/<model>）的外部 ACP 成员生效');
+        }
+        if (!agentsSvc || typeof agentsSvc.create !== 'function') {
+          throw new Error('宿主未提供 ctx.agents.create，无法创建 Swarm Worker 会话');
+        }
+      }
+
       // Only the CALLER's own history may be forked; a rejected fork target
       // fails before any child session or worktree is allocated.
-      const forkData = this.resolveCallerForkSeed(callerAgent, callerName, args.fork);
+      const forkData = isAgyTarget ? null : this.resolveCallerForkSeed(callerAgent, callerName, args.fork);
       if (
         forkData &&
         delegatedPolicies?.sandboxMode === undefined &&
@@ -2630,6 +3629,29 @@ class SwarmHostController {
       const addedMembers = [];
 
       for (const spec of specs) {
+        if (isAgyTarget) {
+          addedMembers.push(
+            await this._addAgyMember({
+              store,
+              coordinatorSessionId,
+              callerName,
+              spec,
+              resolvedModel,
+              agyPolicy,
+              requestedWorkspace,
+              baseCwd,
+              requestedChannels,
+              childDepth,
+            })
+          );
+          continue;
+        }
+        // 原生创建前最后一道硬断言：绝不允许 agy-acp 模型误入 ctx.agents.create。
+        if (resolvedModel.backend === AGY_BACKEND || isAgyModelRoute(resolvedModel)) {
+          throw new Error(
+            `拒绝将外部 ACP 模型 "${resolvedModel.modelDisplay}" 派发给原生 DSH Worker`
+          );
+        }
         const childSessionId = crypto.randomUUID();
         const opAbort = this._memberAbort(childSessionId);
         let createdHandle = null;
@@ -2927,6 +3949,7 @@ class SwarmHostController {
 
     if (markedDone) {
       this._clearAllMonitorTasksForSwarm(store);
+      this._shutdownAgyMembersForDone(store);
       this._maybeReleaseDoneStoreLock(store);
       return {
         status: 'posted',
@@ -2975,6 +3998,787 @@ class SwarmHostController {
     }
     const pending = pendingTargets.map((m) => m.name);
     return { woken, wakeErrors, pending, steered };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 可选外部 agy-acp 队友生命周期与 MCP 留言板桥                         */
+  /* ------------------------------------------------------------------ */
+
+  /** 惰性创建 Swarm 专属 MCP 桥（listen 推迟到首个 agy-acp 轮次）。 */
+  _ensureMcpBridge() {
+    if (this.mcpBridge) return this.mcpBridge;
+    this.mcpBridge = new SwarmMcpBridgeServer({
+      baseDir: this.stores.baseDir,
+      maxPostsPerTurn:
+        Number.isSafeInteger(this.config.maxAgyPostsPerTurn) && this.config.maxAgyPostsPerTurn > 0
+          ? this.config.maxAgyPostsPerTurn
+          : MAX_POSTS_PER_TURN,
+      resolveStore: (coordinatorSessionId) => this.stores.getOrLoadStore(coordinatorSessionId),
+      isDisposed: () => this.disposed,
+      onReadBoard: (context) => this._bridgeReadBoard(context),
+      onPostMessage: (context) => this._bridgePostMessage(context),
+    });
+    return this.mcpBridge;
+  }
+
+  /** 桥 read_board：身份固定取服务端 grant.memberName。 */
+  _bridgeReadBoard({ store, member, callerName, args }) {
+    const toInt = (value) => (Number.isSafeInteger(value) ? value : undefined);
+    const result = store.readBoard(callerName, {
+      since: toInt(args.since),
+      limit: toInt(args.limit),
+      seqs: Array.isArray(args.seqs) ? args.seqs.filter((n) => Number.isSafeInteger(n)) : undefined,
+      channel: typeof args.channel === 'string' && args.channel ? args.channel : undefined,
+      status: args.status === true,
+    });
+    if (args.inbox_only === true && Array.isArray(result.messages)) {
+      const fresh = store.getMember(member.name) || member;
+      return {
+        ...result,
+        messages: result.messages.filter((msg) => store.doesMessageTriggerMember(fresh, msg, true)),
+        inbox_only: true,
+      };
+    }
+    return result;
+  }
+
+  /** 桥 post_message：作者固定取服务端 grant.memberName，并按门铃唤醒收件人。 */
+  async _bridgePostMessage({ store, authorName, args }) {
+    const text = typeof args.text === 'string' ? args.text : '';
+    const channel = typeof args.channel === 'string' && args.channel ? args.channel : undefined;
+    const outcome = store.postMessage(authorName, text, { channel });
+    const { woken, wakeErrors, pending } = await this._dispatchPostWakes(store, outcome);
+    return {
+      status: 'posted',
+      seq: outcome.message.seq,
+      channel: outcome.message.channel,
+      woken,
+      ...(pending.length > 0 ? { pending_wakeup: pending } : {}),
+      ...(wakeErrors.length > 0 ? { wake_errors: wakeErrors } : {}),
+      head: outcome.head,
+    };
+  }
+
+  /** 由最后一条命中该成员门铃的消息作者充当「触发者」（自动归档的默认收件人）。 */
+  _pickTriggerAuthor(store, member, batch) {
+    if (!Array.isArray(batch) || batch.length === 0) return '';
+    for (let index = batch.length - 1; index >= 0; index -= 1) {
+      const msg = batch[index];
+      try {
+        if (store.doesMessageTriggerMember(member, msg, true)) return msg.agent;
+      } catch {
+        // ignore malformed message
+      }
+    }
+    return batch[batch.length - 1]?.agent || '';
+  }
+
+  /** 解析可用于拉起 Stdio MCP 子进程的纯 Node 可执行文件。 */
+  async _resolveNodeExecutable() {
+    const configured = typeof this.config.nodeExecutable === 'string' ? this.config.nodeExecutable.trim() : '';
+    if (configured) {
+      let stat = null;
+      try {
+        stat = fs.statSync(configured);
+      } catch {
+        stat = null;
+      }
+      if (!stat) {
+        throw new Error(`配置项 nodeExecutable 指向的路径不存在：${configured}`);
+      }
+      if (typeof stat.isDirectory === 'function' && stat.isDirectory()) {
+        throw new Error(`配置项 nodeExecutable 指向的是目录而非可执行文件：${configured}`);
+      }
+      return configured;
+    }
+    let subprocess = null;
+    try {
+      subprocess = this.ctx?.get?.('subprocess') || this.ctx?.subprocess || null;
+    } catch {
+      subprocess = null;
+    }
+    return resolveNodeExecutable({ subprocess });
+  }
+
+  /** 拉起一个 agy-acp 外部成员（不创建 DSH 原生子会话）。 */
+  async _addAgyMember({
+    store,
+    coordinatorSessionId,
+    callerName,
+    spec,
+    resolvedModel,
+    agyPolicy,
+    requestedWorkspace,
+    baseCwd,
+    requestedChannels,
+    childDepth,
+  }) {
+    const agySvc = this._getAgyService();
+    if (!agySvc || typeof agySvc.runDirectTurn !== 'function') {
+      throw new Error(
+        '当前宿主未安装或未启用 dsh-agy-acp 扩展（如 @local/dsh-agy-acp），无法拉起外部 ACP 成员'
+      );
+    }
+    const memberSessionId = `agy-${crypto.randomUUID()}`;
+    const agyWorkerName = makeAgyWorkerName(spec.name, coordinatorSessionId, memberSessionId);
+    let registered = null;
+    try {
+      const member = store.registerMember({
+        name: spec.name,
+        sessionId: memberSessionId,
+        addedBy: callerName,
+        provider: 'agy-acp',
+        model: resolvedModel.model,
+        modelDisplay: resolvedModel.modelDisplay,
+        reasoningEffort: resolvedModel.reasoningEffort,
+        workspace: requestedWorkspace,
+        workspaceDir: '',
+        cwd: baseCwd,
+        channels: requestedChannels,
+        delegationDepth: childDepth,
+        agentPreset: '',
+        backend: AGY_BACKEND,
+        agySessionId: null,
+        agyWorkerName,
+        agyMode: agyPolicy.mode,
+        agyFullAccess: agyPolicy.fullAccess,
+        agyAccessMode: agyPolicy.accessMode,
+      });
+      registered = member;
+      this._memberAbort(memberSessionId);
+
+      if (requestedWorkspace === 'share' && typeof this.config.workspacePrepare === 'function') {
+        const customWs = await this.config.workspacePrepare({
+          coordinatorSessionId,
+          memberName: member.name,
+          childSessionId: memberSessionId,
+          baseCwd,
+          mode: 'share',
+          branchName: `swarm-${shortSha256(coordinatorSessionId, 8)}-${member.name}-${shortSha256(memberSessionId, 4)}`,
+          agent: null,
+          signal: this._memberAbort(memberSessionId).signal,
+        });
+        const wsPath = customWs?.path || customWs?.cwd || customWs?.workspaceDir || baseCwd;
+        member.cwd = wsPath;
+        member.workspaceDir = customWs?.workspaceDir ?? wsPath;
+        store._persistState();
+      }
+      if (this.disposed || store.closed || member.killed) {
+        throw new Error(`成员 "${member.name}" 的创建在完成前已被取消（killed / controller dispose）`);
+      }
+
+      member.state = 'working';
+      const briefPost = store.postMessage(callerName, `@${member.name} ${spec.brief}`);
+      member.lastReadSeq = briefPost.head;
+      member.pendingWakeup = false;
+      store._persistState();
+
+      const initialBody = [
+        `你的初始任务已记录在公共留言板 #${briefPost.message.seq}（由 @${callerName} 发布，当前留言板最新序号 #${briefPost.head}）：`,
+        '',
+        spec.brief,
+        '',
+        `完成后请调用 post_message 并 @${callerName} 汇报结果，然后直接结束本轮。`,
+      ].join('\n');
+      await this._startAgyMemberTurn(store, member, initialBody, {
+        triggerAuthor: callerName,
+        isInitial: true,
+      });
+
+      return {
+        name: member.name,
+        sessionId: member.sessionId,
+        model: member.modelDisplay,
+        backend: AGY_BACKEND,
+        agy_mode: member.agyMode,
+        agy_worker: agyWorkerName,
+        workspace: member.workspace,
+        cwd: member.cwd,
+        brief_seq: briefPost.message.seq,
+      };
+    } catch (err) {
+      if (registered && !registered.killed) {
+        try {
+          store.markMemberKilled('coordinator', registered.name);
+        } catch {
+          // rollback bookkeeping is best effort
+        }
+        this._stopAgyMember(store, registered);
+      }
+      this.memberAborts.delete(memberSessionId);
+      throw err;
+    }
+  }
+
+  /**
+   * 阶段一（等待就绪）：完成桥启动、Node 解析、父权限夹逼、终态闸门与 Token 签发，
+   * 任一步失败直接抛错（绝不让 _wakeMember 过早 ackWakeDelivery）；
+   * 阶段二（非阻塞后台）：接受派发后立即在后台启动 _executeAgyMemberTurn。
+   */
+  async _startAgyMemberTurn(store, member, bodyText, { triggerAuthor, isInitial = false } = {}) {
+    const agySvc = this._getAgyService();
+    if (!agySvc || typeof agySvc.runDirectTurn !== 'function') {
+      throw new Error(
+        `当前宿主未安装或未启用 dsh-agy-acp 扩展，无法唤醒外部 ACP 成员 "${member.name}"`
+      );
+    }
+    const existingTurn = this.agyTurns.get(member.sessionId);
+    if (existingTurn && !existingTurn.abortController?.signal?.aborted) {
+      throw new Error(`外部 ACP 成员 "${member.name}" 上一轮仍在运行，拒绝并发重入`);
+    }
+
+    const epoch = (member.activationEpoch || 0) + 1;
+    const nextCount = (member.activationCount || 0) + 1;
+    const turnAbort = new AbortController();
+    const memberAbortSignal = this._memberAbort(member.sessionId).signal;
+    const disposeSignal = this.disposeAbortController.signal;
+    const forwardAbort = (reason) => {
+      if (!turnAbort.signal.aborted) {
+        try {
+          turnAbort.abort(reason);
+        } catch {
+          // ignore
+        }
+      }
+    };
+    const onMemberAbort = () => forwardAbort(memberAbortSignal.reason || 'member aborted');
+    const onDisposeAbort = () => forwardAbort(disposeSignal.reason || 'controller disposed');
+    if (memberAbortSignal.aborted) forwardAbort(memberAbortSignal.reason);
+    else memberAbortSignal.addEventListener('abort', onMemberAbort, { once: true });
+    if (disposeSignal.aborted) forwardAbort(disposeSignal.reason);
+    else disposeSignal.addEventListener('abort', onDisposeAbort, { once: true });
+    const detachAbortListeners = () => {
+      try {
+        memberAbortSignal.removeEventListener('abort', onMemberAbort);
+      } catch {
+        // ignore
+      }
+      try {
+        disposeSignal.removeEventListener('abort', onDisposeAbort);
+      } catch {
+        // ignore
+      }
+    };
+
+    const turn = {
+      epoch,
+      coordinatorSessionId: store.coordinatorSessionId,
+      memberName: member.name,
+      agyWorkerName: member.agyWorkerName,
+      acpSessionId: member.agySessionId || null,
+      abortController: turnAbort,
+      promise: null,
+    };
+    this.agyTurns.set(member.sessionId, turn);
+
+    let grant = null;
+    try {
+      const bridge = this._ensureMcpBridge();
+      await bridge.ensureStarted();
+      const nodePath = await this._resolveNodeExecutable();
+      const fresh = store.closed ? null : store.getMember(member.name);
+      if (
+        turnAbort.signal.aborted ||
+        this.disposed ||
+        store.closed ||
+        Boolean(store.state?.done) ||
+        !fresh ||
+        fresh.killed
+      ) {
+        throw new Error(`外部 ACP 成员 "${member.name}" 在派发前已取消或停止`);
+      }
+      const turnPolicy = this._resolveAgyTurnPolicy(store, fresh);
+      const hadPreviousSession = Boolean(fresh.agySessionId);
+      const promptText = buildAgyWorkerPromptEnvelope({
+        member: fresh,
+        coordinatorSessionId: store.coordinatorSessionId,
+        body: bodyText,
+        isInitial: isInitial === true || !hadPreviousSession,
+      });
+
+      // 全部前置准备完成：落盘 epoch / working 并签发本轮 Token，至此正式接受派发。
+      store.updateMemberAgyState(fresh.sessionId, {
+        activationEpoch: epoch,
+        activationCount: nextCount,
+        agyLive: { runId: '', phase: 'queued', pid: 0, activity: AGY_PHASE_LABELS.queued },
+      });
+      store.updateMemberRuntimeState(fresh.sessionId, {
+        state: 'working',
+        lastError: '',
+        activity: AGY_PHASE_LABELS.queued,
+      });
+      grant = bridge.issueTurnGrant({
+        coordinatorSessionId: store.coordinatorSessionId,
+        memberName: fresh.name,
+        memberSessionId: fresh.sessionId,
+        activationEpoch: epoch,
+      });
+
+      turn.promise = this._trackOp(
+        this._executeAgyMemberTurn({
+          store,
+          member: fresh,
+          promptText,
+          triggerAuthor: triggerAuthor || '',
+          epoch,
+          turnSignal: turnAbort.signal,
+          detachAbortListeners,
+          grant,
+          turnPolicy,
+          nodePath,
+          hadPreviousSession,
+        })
+      ).catch(() => {});
+      return { epoch };
+    } catch (err) {
+      try {
+        grant?.revoke();
+      } catch {
+        // ignore
+      }
+      detachAbortListeners();
+      const current = this.agyTurns.get(member.sessionId);
+      if (current && current.epoch === epoch) this.agyTurns.delete(member.sessionId);
+      throw err;
+    }
+  }
+
+  /** 轮次真正开跑前的统一闸门：命中终态时中止，不调 runDirectTurn。 */
+  _abortAgyTurnIfStale(store, member, epoch, turnSignal) {
+    const fresh = store.closed ? null : store.getMember(member.name);
+    const stale =
+      Boolean(turnSignal?.aborted) ||
+      this.disposed ||
+      store.closed ||
+      Boolean(store.state?.done) ||
+      !fresh ||
+      fresh.killed ||
+      (fresh.activationEpoch || 0) !== epoch;
+    if (!stale) return false;
+    const current = this.agyTurns.get(member.sessionId);
+    if (current && current.epoch === epoch) this.agyTurns.delete(member.sessionId);
+    if (!this.disposed && !store.closed && fresh && !fresh.killed) {
+      try {
+        store.updateMemberAgyState(fresh.sessionId, { agyLive: null });
+        store.updateMemberRuntimeState(fresh.sessionId, { state: 'stopped', activity: '' });
+        if (store.state.done) this._maybeReleaseDoneStoreLock(store);
+        else this._wakeUnblockedWaiters(store);
+      } catch {
+        // ignore teardown errors
+      }
+    }
+    return true;
+  }
+
+  /** 本轮实际运行权限 = 成员持久化权限 ∩ 在线协调员父会话当前策略（只收紧不提权；查协调员抛错 fail-closed 降为 plan）。 */
+  _resolveAgyTurnPolicy(store, member) {
+    let coordAgent = null;
+    try {
+      const agentsSvc =
+        typeof this.ctx?.get === 'function' ? this.ctx.get('agents') : this.ctx?.agents;
+      coordAgent = agentsSvc?.get?.(store.coordinatorSessionId) || null;
+    } catch {
+      return {
+        mode: 'plan',
+        planMode: true,
+        fullAccess: false,
+        accessMode: 'read-only',
+        live: true,
+      };
+    }
+    if (!coordAgent) return clampAgyTurnPolicy(member, null);
+    const sandboxMode = readStrictSandboxMode(this.ctx, coordAgent);
+    const planMode = readCallerPlanMode(this.ctx, coordAgent);
+    return clampAgyTurnPolicy(member, { sandboxMode, planMode });
+  }
+
+  /** 已就绪 agy-acp 轮次的后台执行与终态收敛。 */
+  async _executeAgyMemberTurn({
+    store,
+    member,
+    promptText,
+    triggerAuthor,
+    epoch,
+    turnSignal,
+    detachAbortListeners,
+    grant,
+    turnPolicy,
+    nodePath,
+    hadPreviousSession,
+  }) {
+    // 让出到下一个宏任务，保证 _wakeMember 的 ackWakeDelivery 先于任何收尾落盘。
+    await new Promise((resolve) => setImmediate(resolve));
+    let result = null;
+    let failure = null;
+    try {
+      if (this._abortAgyTurnIfStale(store, member, epoch, turnSignal)) return;
+      const agySvc = this._getAgyService();
+      if (!agySvc || typeof agySvc.runDirectTurn !== 'function') {
+        throw new Error('dsh-agy-acp 服务不可用');
+      }
+
+      let lastLiveSignature = '';
+      let lastPhase = '';
+      let lastPushAt = 0;
+      const onProgress = (live) => {
+        if (this.disposed || store.closed) return;
+        const described = describeAgyProgress(live);
+        if (!described) return;
+        if (
+          described.phase === 'done' ||
+          described.phase === 'completed' ||
+          described.phase === 'cancelled' ||
+          described.phase === 'error'
+        ) {
+          return;
+        }
+        const signature =
+          described.phase + '|' + String(described.pid) + '|' + described.runId + '|' + described.activity;
+        if (signature === lastLiveSignature) return;
+        const phaseChanged = described.phase !== lastPhase;
+        const now = Date.now();
+        if (!phaseChanged && now - lastPushAt < AGY_PROGRESS_THROTTLE_MS) return;
+        lastLiveSignature = signature;
+        lastPhase = described.phase;
+        lastPushAt = now;
+        try {
+          // 仅更新内存态并推送 Typert 快照流，绝不在高频 onProgress 里写盘 state.json。
+          store.updateMemberLiveTransient(member.sessionId, {
+            agyLive: described,
+            activity: redactActivityText(described.activity),
+          });
+        } catch {
+          // 阶段展示失败绝不影响本轮
+        }
+      };
+
+      const fresh = store.getMember(member.name) || member;
+      const effectiveAccessMode =
+        turnPolicy.accessMode === 'danger-full-access' ? 'full-access' : turnPolicy.accessMode;
+      const allowedWriteRoots = fresh.cwd ? [fresh.cwd] : [];
+      result = await agySvc.runDirectTurn({
+        workerKey: fresh.agyWorkerName,
+        cwd: fresh.cwd || undefined,
+        modelId: fresh.model,
+        mode: turnPolicy.mode,
+        accessMode: effectiveAccessMode,
+        allowedWriteRoots,
+        prompt: promptText,
+        acpSessionId: fresh.agySessionId || undefined,
+        mcpServers: [
+          {
+            name: SWARM_MCP_SERVER_NAME,
+            command: nodePath,
+            args: [MCP_STDIO_ENTRY, '--auth-file', grant.authFilePath],
+            env: [{ name: 'DSH_SWARM_BRIDGE_AUTH_FILE', value: grant.authFilePath }],
+          },
+        ],
+        autoApproveToolNames: isSwarmBridgeToolName,
+        signal: turnSignal,
+        onProgress,
+      });
+    } catch (err) {
+      failure = err;
+      if (err && err.partial && typeof err.partial === 'object') result = err.partial;
+    } finally {
+      try {
+        grant?.revoke();
+      } catch {
+        // ignore
+      }
+      try {
+        detachAbortListeners?.();
+      } catch {
+        // ignore
+      }
+      const current = this.agyTurns.get(member.sessionId);
+      if (current && current.epoch === epoch) this.agyTurns.delete(member.sessionId);
+    }
+
+    try {
+      this._settleAgyTurn({
+        store,
+        member,
+        result,
+        failure,
+        grant,
+        triggerAuthor,
+        epoch,
+        hadPreviousSession,
+      });
+    } catch {
+      // 收尾记账失败不得冒成未处理拒绝
+    }
+  }
+
+  /** 四象限终态与未发帖纯文本兜底矩阵。 */
+  _settleAgyTurn({
+    store,
+    member,
+    result,
+    failure,
+    grant,
+    triggerAuthor,
+    epoch,
+    hadPreviousSession = false,
+  }) {
+    if (this.disposed || store.closed) return;
+    const fresh = store.getMember(member.name);
+    // 先校验存活状态与激活代次，再写任何状态：彻底杜绝旧轮覆盖新轮 agySessionId 或误清 agyLive。
+    if (!fresh || fresh.killed) return;
+    if ((fresh.activationEpoch || 0) !== epoch) return;
+
+    const tainted = result?.tainted === true;
+    const resumeFailed =
+      hadPreviousSession && (result?.resumed === false || result?.contextReset === true);
+    const resumeSucceeded = !tainted && hadPreviousSession && result?.resumed === true;
+    const returnedSessionId = tainted
+      ? null
+      : typeof result?.acpSessionId === 'string' && result.acpSessionId
+        ? result.acpSessionId
+        : typeof result?.agySessionId === 'string' && result.agySessionId
+          ? result.agySessionId
+          : '';
+    const lastTurnTokens = extractAgyTurnUsage(result);
+    try {
+      store.updateMemberAgyState(fresh.sessionId, {
+        ...(tainted ? { agySessionId: null } : returnedSessionId ? { agySessionId: returnedSessionId } : {}),
+        agyLive: null,
+        ...(resumeFailed
+          ? { agyContextReset: true, agyNotice: AGY_RESUME_RESET_NOTICE }
+          : resumeSucceeded
+            ? { agyContextReset: false, agyNotice: '' }
+            : {}),
+        ...(lastTurnTokens
+          ? { agyUsage: mergeAgyUsage(fresh.agyUsage, lastTurnTokens) }
+          : {}),
+      });
+    } catch {
+      // 账单与阶段展示失败不影响终态收敛
+    }
+
+    if (store.state.done) {
+      store.updateMemberRuntimeState(fresh.sessionId, { state: 'stopped', activity: '' });
+      this._maybeReleaseDoneStoreLock(store);
+      return;
+    }
+
+    const postCount = grant?.grantState?.postCount || 0;
+    const outputText =
+      typeof result?.text === 'string'
+        ? result.text
+        : typeof result?.outputText === 'string'
+          ? result.outputText
+          : '';
+    const completed =
+      !failure &&
+      result &&
+      result.ok !== false &&
+      result.status === 'completed';
+
+    // 象限 4：失败 / 取消 —— 绝不代发残缺文本
+    if (!completed) {
+      const baseDetail =
+        (failure ? extractErrorMessage(failure) : '') ||
+        (result?.error ? String(result.error) : '') ||
+        (result?.detail ? String(result.detail) : '') ||
+        `agy 轮次未成功（${String(result?.status || 'unknown')}）`;
+      const detail = resumeFailed ? `${AGY_RESUME_RESET_NOTICE}；${baseDetail}` : baseDetail;
+      store.updateMemberRuntimeState(fresh.sessionId, {
+        state: 'stopped',
+        activity: '',
+        lastError: redactErrorText(detail),
+      });
+      this._wakeUnblockedWaiters(store);
+      return;
+    }
+
+    // 象限 1：已主动发帖，直接进入休眠
+    if (postCount > 0) {
+      store.updateMemberRuntimeState(fresh.sessionId, { lastError: '', activity: '' });
+      this.handleMemberIdle(fresh.sessionId);
+      return;
+    }
+
+    const trimmed = outputText.trim();
+    // 象限 3：空输出异常（若有 deniedActions 则附去重脱敏摘要）
+    if (!trimmed) {
+      const baseEmpty = formatAgyEmptyTurnError(result);
+      const detail = resumeFailed ? `${AGY_RESUME_RESET_NOTICE}；${baseEmpty}` : baseEmpty;
+      store.updateMemberRuntimeState(fresh.sessionId, {
+        state: 'stopped',
+        activity: '',
+        lastError: redactErrorText(detail),
+      });
+      this._wakeUnblockedWaiters(store);
+      return;
+    }
+
+    // 象限 2：漏调 post_message 的纯文本回复 → 自动补 @触发者 归档到 #main
+    store.updateMemberRuntimeState(fresh.sessionId, { lastError: '', activity: '' });
+    let outcome = null;
+    try {
+      const archiveBody = resumeFailed ? `[注：${AGY_RESUME_RESET_NOTICE}]\n${trimmed}` : trimmed;
+      outcome = this._autoArchiveAgyOutput(store, fresh, archiveBody, triggerAuthor);
+    } catch (err) {
+      store.updateMemberRuntimeState(fresh.sessionId, {
+        lastError: redactErrorText(`自动归档 agy 回复失败：${extractErrorMessage(err)}`),
+      });
+    }
+    this.handleMemberIdle(fresh.sessionId);
+    if (outcome) {
+      this._dispatchPostWakes(store, outcome).catch(() => {});
+    }
+  }
+
+  /** 把漏调 post_message 的纯文本回复归档到 #main（必要时补齐 @收件人）。 */
+  _autoArchiveAgyOutput(store, member, trimmed, triggerAuthor) {
+    let hasDoorbell = false;
+    let parseable = true;
+    try {
+      const bells = parseMessageDoorbells(trimmed, store._membersMap(), store._channelsMap());
+      hasDoorbell =
+        bells.mentions.some((name) => name !== member.name) ||
+        bells.channelMentions.length > 0 ||
+        bells.broadcast === true;
+    } catch {
+      parseable = false;
+    }
+    if (parseable && hasDoorbell) {
+      return store.postMessage(member.name, `${AGY_AUTO_ARCHIVE_TAG}\n${trimmed}`);
+    }
+    let recipient = triggerAuthor || member.addedBy || 'coordinator';
+    const target = store.getMember(recipient);
+    if (!target || target.killed || target.name === member.name) recipient = 'coordinator';
+    const body = parseable ? trimmed : fenceAroundText(trimmed);
+    return store.postMessage(member.name, `@${recipient} ${AGY_AUTO_ARCHIVE_TAG}\n\n${body}`);
+  }
+
+  /** 吊销 Token 并调用 ctx.agyAcp.stopWorker 停止外部成员轮次。 */
+  _stopAgyMember(store, member) {
+    if (!member || member.backend !== AGY_BACKEND) return;
+    const runningTurn = this.agyTurns.get(member.sessionId);
+    if (runningTurn) {
+      if (runningTurn.abortController && !runningTurn.abortController.signal.aborted) {
+        try {
+          runningTurn.abortController.abort('agy member stopped');
+        } catch {
+          // ignore
+        }
+      }
+      this.agyTurns.delete(member.sessionId);
+    }
+    try {
+      this.mcpBridge?.revokeMemberGrants(store.coordinatorSessionId, member.name);
+    } catch {
+      // ignore
+    }
+    const agySvc = this._getAgyService();
+    if (!agySvc || !member.agyWorkerName) return;
+    try {
+      agySvc.stopWorker?.(member.agyWorkerName, member.agySessionId || undefined);
+    } catch {
+      // ignore
+    }
+  }
+
+  /** [done] 结项：abort 本轮信号、吊销 Token、stopWorker 并清空瞬态 agyLive。 */
+  _shutdownAgyMembersForDone(store) {
+    for (const member of store.state.members) {
+      if (member.killed || member.backend !== AGY_BACKEND) continue;
+      this._abortMember(member.sessionId, 'swarm marked [done]');
+      this.memberAborts.delete(member.sessionId);
+      this._stopAgyMember(store, member);
+      if (member.state === 'working') {
+        try {
+          store.updateMemberAgyState(member.sessionId, { agyLive: null });
+          store.updateMemberRuntimeState(member.sessionId, { state: 'stopped', activity: '' });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  /** swarm{action:"model"} 的 agy-acp 分支：仅允许 agy-acp ⇄ agy-acp 同后端热切。 */
+  async _switchAgyMemberModel({
+    store,
+    callerName,
+    callerAgent,
+    callerRoute,
+    targetName,
+    targetRow,
+    targetIsAgy,
+    requestIsAgy,
+    args,
+  }) {
+    const requestedRaw = typeof args?.model === 'string' ? args.model.trim() : '';
+    if (requestedRaw && describeModelRuleState(this.config, requestedRaw).blocked) {
+      assertSwarmModelAllowed(this.config, requestedRaw);
+    }
+    if (!targetIsAgy && requestIsAgy) {
+      if (!this._isAgyAcpAvailable()) {
+        throw new Error(
+          `当前宿主未安装或未启用 dsh-agy-acp 扩展（如 @local/dsh-agy-acp），无法切换到外部 ACP 模型 "${requestedRaw || 'agy-acp'}"`
+        );
+      }
+      throw new Error(
+        `成员 "${targetRow?.name || targetName}" 是 DSH 原生会话，不能切换到外部 ACP 模型（禁止 dsh ⇄ agy-acp 跨后端切换；请 kill 后重新 add）`
+      );
+    }
+    if (targetIsAgy && !requestIsAgy) {
+      throw new Error(
+        `成员 "${targetRow.name}" 是外部 ACP 成员，只能切换到 agy-acp/<model>（或 agy/<model>），禁止 agy-acp ⇄ dsh 跨后端切换`
+      );
+    }
+    const effectiveSpec =
+      requestedRaw || (callerRoute?.model ? `agy-acp/${callerRoute.model}` : 'agy-acp');
+    const resolvedModel = this._resolveAgyModel(effectiveSpec);
+    assertSwarmModelAllowed(
+      this.config,
+      { ...resolvedModel, requested: requestedRaw },
+      { inherited: requestedRaw === '' }
+    );
+    let modePatch = {};
+    if (args?.agy_mode !== undefined && args.agy_mode !== null && args.agy_mode !== '') {
+      const policy = resolveAgyPolicy({
+        sandboxMode: readStrictSandboxMode(this.ctx, callerAgent),
+        planMode: readCallerPlanMode(this.ctx, callerAgent),
+        requestedMode: args.agy_mode,
+      });
+      modePatch = {
+        agyMode: policy.mode,
+        agyFullAccess: policy.fullAccess,
+        agyAccessMode: policy.accessMode,
+      };
+    }
+    const { member, previousModelDisplay } = store.setMemberModel(callerName, targetName, resolvedModel, {
+      pendingModelSync: false,
+    });
+    if (Object.keys(modePatch).length > 0) {
+      store.updateMemberAgyState(member.sessionId, modePatch);
+    }
+
+    if (member.name !== callerName && member.lastError) {
+      await this._deliverPromptToMember(
+        store,
+        member,
+        `[swarm] 你的运行模型已由 @${callerName} 从 ${previousModelDisplay} 切换为 ${resolvedModel.modelDisplay}，ACP 会话历史完整保留，请继续未完成的工作。`,
+        store.coordinatorSessionId,
+        { triggerAuthor: callerName }
+      );
+    }
+
+    return {
+      status: 'switched',
+      name: member.name,
+      backend: AGY_BACKEND,
+      previous_model: previousModelDisplay,
+      model: resolvedModel.modelDisplay,
+      reasoning_effort: resolvedModel.reasoningEffort,
+      agy_mode: member.agyMode,
+      pending_model_sync: false,
+    };
   }
 
   async executeReadBoardTool(args, exec) {
@@ -3058,6 +4862,13 @@ function createSwarmTools(controller) {
           'Any model configured in this DSH installation can be dispatched unless the Swarm model-dispatch settings forbid it; ' +
           'call swarm{action:"models"} to see the live catalog. ' +
           'A model disabled by those settings is rejected outright and never silently replaced.',
+      },
+      agy_mode: {
+        type: 'string',
+        enum: ['plan', 'accept-edits', 'auto', 'default'],
+        description:
+          'Optional session mode for members backed by an optional external ACP extension. Defaults to accept-edits under a writable parent; forced to plan when the caller is in Plan mode or a read-only sandbox (explicit write modes are rejected). ' +
+          'Passing agy_mode to a native DSH member raises an error.',
       },
       workspace: {
         type: 'string',
@@ -3669,6 +5480,20 @@ function registerHostEventListeners(ctx, controller) {
     for (const member of store.state.members) {
       if (member.role === 'coordinator' || member.killed) continue;
       controller._abortMember(member.sessionId, 'workspace/session-stop');
+      // 释放已触发的控制器，避免非 killed 成员在 stop 后因永久 aborted 句柄无法再次被唤醒。
+      controller.memberAborts.delete(member.sessionId);
+      if (member.backend === AGY_BACKEND) {
+        controller._stopAgyMember(store, member);
+        if (member.state === 'working') {
+          try {
+            store.updateMemberAgyState(member.sessionId, { agyLive: null });
+            store.updateMemberRuntimeState(member.sessionId, { state: 'stopped', activity: '' });
+          } catch {
+            // ignore
+          }
+        }
+        continue;
+      }
       const live =
         controller.liveHandles.get(member.sessionId)?.agent || agentsSvc?.get?.(member.sessionId);
       controller._cancelAgent(live, 'workspace/session-stop');
@@ -3707,8 +5532,8 @@ function applyVolatileConfig(controller, rawConfig) {
 }
 
 /**
- * 本插件有专属 Web 设置页（settings.section id: 'local-dsh-swarm'），
- * 关闭宿主自动生成的重复配置表单。
+ * 本插件在插件详情页自带内联配置面板（plugins.bundle.config, key: 'dsh-agy-swarm'），
+ * 因此关闭宿主自动生成的重复配置表单。
  * 必须用 `typeof ctx.inject === 'function'` 守卫：既不污染 plugin.inject 数组，
  * 也不破坏最小 fakeCtx（无 settings 服务）的挂载单测。
  */
@@ -3818,8 +5643,14 @@ function apply(ctx, config = {}) {
         }
         const rawInput = String(invocation.rawInput || '').trim();
         const lower = rawInput.toLowerCase();
-        const store = controller.stores.getOrCreateStore(sessionId);
         const route = readAgentModelRoute(agent);
+        if (isAgyModelRoute(route) && lower !== 'status') {
+          return {
+            kind: 'error',
+            text: '当前会话使用 ACP 通道，不能作为 Swarm 协调员，请切回原生 DSH 模型后执行 `/swarm`（ACP 可在集群内作为队友调用）。',
+          };
+        }
+        const store = controller.stores.getOrCreateStore(sessionId);
         store.ensureCoordinator({
           provider: route.provider,
           model: route.model,
@@ -3906,7 +5737,7 @@ function apply(ctx, config = {}) {
       description:
         '组建并协调多智能体 Swarm 协作集群：通过共享 #seq 公共留言板、@name 门铃唤醒、热分叉与隔离工作区并行完成复杂任务。',
       source: 'runtime',
-      content: COORDINATOR_SKILL_CONTENT,
+      content: buildCoordinatorSkillContent({ agyAcpAvailable: controller._isAgyAcpAvailable() }),
       invocation: {
         modelInvocable: true,
         userInvocable: !hasNativeCommands,
@@ -3964,6 +5795,16 @@ module.exports = {
   readAgentDelegationDepth,
   captureDelegatedPolicyOverrides,
   setDshScopeForTests,
+  SWARM_MCP_SERVER_NAME,
+  SWARM_BRIDGE_AUTO_APPROVE_TOOLS,
+  AGY_BACKEND,
+  AGY_MODES,
+  MCP_STDIO_ENTRY,
+  AGY_PROGRESS_THROTTLE_MS,
+  AGY_AUTO_ARCHIVE_TAG,
+  AGY_EMPTY_TURN_MESSAGE,
+  AGY_RESUME_RESET_NOTICE,
+  formatAgyEmptyTurnError,
   SWARM_CONFIG_DEFAULTS,
   normalizeSwarmConfig,
   applyVolatileConfig,
@@ -3972,4 +5813,17 @@ module.exports = {
   isSwarmModelAllowed,
   assertSwarmModelAllowed,
   describeModelRuleState,
+  AGY_PHASE_LABELS,
+  describeAgyProgress,
+  extractAgyTurnUsage,
+  mergeAgyUsage,
+  isSwarmBridgeToolName,
+  isAgyModelSpec,
+  isAgyModelRoute,
+  makeAgyWorkerName,
+  resolveAgyPolicy,
+  readCallerPlanMode,
+  readStrictSandboxMode,
+  clampAgyTurnPolicy,
+  resolveNodeExecutable,
 };
