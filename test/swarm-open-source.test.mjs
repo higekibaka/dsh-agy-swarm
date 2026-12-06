@@ -4,7 +4,7 @@
  * 覆盖：
  *   1. 未安装可选扩展 dsh-agy-acp 时零泄漏（提示词、默认模型清单、设置页保持纯原生）；
  *   2. lastError / activity / 错误回包的脱敏；
- *   3. 插件身份（包名、0.3.1 版本、零硬依赖、patch 与设置页命名空间一致）；
+ *   3. 插件身份（包名、0.4.0 版本、零硬依赖、patch 与设置页命名空间一致）；
  *   4. 仓库内不留个人路径、私有模型清单与兄弟目录相对引用；
  *   5. 模型派发权限（Config / 纯函数 / 路由解析 / 目录 / 协议 / 设置页）。
  */
@@ -95,7 +95,7 @@ test('成员 error/activity 写入点都经过脱敏', () => {
   assert.match(indexSource, /activity: redactActivityText\(/, 'activity 写入必须脱敏');
 });
 
-test('插件身份：清单 0.3.1、零硬耦合依赖、patch 与设置页命名空间一致', () => {
+test('插件身份：清单 0.4.0、零硬耦合依赖、patch 与设置页命名空间一致', () => {
   assert.equal(protocol.PLUGIN_ID, 'dsh-agy-swarm');
   assert.equal(protocol.SWARM_SETTINGS_ID, 'dsh-agy-swarm');
   assert.equal(protocol.SWARM_SETTINGS_NS, 'settings.dshAgySwarm');
@@ -104,7 +104,7 @@ test('插件身份：清单 0.3.1、零硬耦合依赖、patch 与设置页命�
 
   const pkg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'package.json'), 'utf8'));
   assert.equal(pkg.name, 'dsh-agy-swarm');
-  assert.equal(pkg.version, '0.3.1', '版本号必须升级为 0.3.1');
+  assert.equal(pkg.version, '0.4.0', '版本号必须升级为 0.4.0');
   assert.equal(pkg.private, undefined, '公开发布版不得保留 private');
   assert.equal(pkg.license, 'MIT');
   assert.equal(pkg.author, 'higekibaka');

@@ -29,7 +29,7 @@
 | 右侧栏面板 | `dsh-resource://swarm/<sessionId>` 实时渲染 **留言流 / 成员花名册 / @mention 拓扑图**，长留言折叠，顶栏快捷入口与聊天内深链胶囊 |
 | 隔离工作区 | `workspace: "inherit" \| "share"`，`share` 直接委托宿主 `ctx.worktrees.create`，由宿主在会话归档时回收 |
 | 无损热切模型 | `swarm{action:"model"}` 在保留完整对话历史的前提下切换已配置且被允许派发的路由 |
-| 纯原生为主 · 可选合规 ACP 队友 | 默认 100% 原生 DSH 子代理（`ctx.agents.create` / `resume`）；若宿主额外安装了可选扩展 `dsh-agy-acp`（软探测 `ctx.get('agyAcp')`），可按需派发 `agy-acp/<model>`（兼容 `agy/<model>` 简写）外部 ACP 队友，经标准 Stdio MCP 桥（仅暴露 `read_board` / `post_message`）协作；未安装时零泄漏、零硬依赖 |
+| 纯原生为主 · 可选合规 ACP 主会话与队友 | 默认 100% 原生 DSH 子代理（`ctx.agents.create` / `resume`）；若宿主额外安装了可选扩展 `dsh-agy-acp`（软探测 `ctx.get('agyAcp')`），**主会话选 `agy-acp/<model>` 时无需敲 `/swarm` 也能直接拉起并统筹集群**（经独立隔离的协调员 Stdio MCP 桥），并可按需混派原生 DSH 队友与 `agy-acp/<model>`（兼容 `agy/<model>` 简写）外部 ACP 队友；未安装时零泄漏、零硬依赖 |
 | 可视化模型派发权限 | 设置页勾选白名单 / 黑名单（`allowedModels` / `blockedModels`），Host 在工具入口硬拦截：被禁模型与「继承来的默认路由」都会被拒绝并给出明确错误，绝不静默降级；**开源默认两个列表都为空 = 完全放行** |
 
 

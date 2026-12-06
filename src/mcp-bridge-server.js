@@ -24,10 +24,13 @@ const crypto = require('node:crypto');
 const { redactSensitiveText } = require('./redaction.js');
 
 const MAX_POSTS_PER_TURN = 8;
+const MAX_COORDINATOR_POSTS_PER_TURN = 32;
 const MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_GRANT_TTL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_MAX_CONCURRENT_PER_GRANT = 4;
 const BRIDGE_TOOLS = Object.freeze(['read_board', 'post_message']);
+const COORDINATOR_BRIDGE_TOOLS = Object.freeze(['swarm', 'read_board', 'post_message', 'swarm_wait']);
+const ALL_BRIDGE_TOOLS = Object.freeze([...new Set([...BRIDGE_TOOLS, ...COORDINATOR_BRIDGE_TOOLS])]);
 
 class BridgeHttpError extends Error {
   constructor(status, message, code) {
@@ -94,10 +97,16 @@ class SwarmMcpBridgeServer {
     this.isDisposed = typeof options.isDisposed === 'function' ? options.isDisposed : () => false;
     this.onReadBoard = options.onReadBoard;
     this.onPostMessage = options.onPostMessage;
+    this.onSwarm = options.onSwarm;
+    this.onSwarmWait = options.onSwarmWait;
     this.maxPostsPerTurn =
       Number.isSafeInteger(options.maxPostsPerTurn) && options.maxPostsPerTurn > 0
         ? options.maxPostsPerTurn
         : MAX_POSTS_PER_TURN;
+    this.maxCoordinatorPostsPerTurn =
+      Number.isSafeInteger(options.maxCoordinatorPostsPerTurn) && options.maxCoordinatorPostsPerTurn > 0
+        ? options.maxCoordinatorPostsPerTurn
+        : MAX_COORDINATOR_POSTS_PER_TURN;
     this.maxBodyBytes =
       Number.isSafeInteger(options.maxBodyBytes) && options.maxBodyBytes > 0
         ? options.maxBodyBytes
@@ -174,6 +183,8 @@ class SwarmMcpBridgeServer {
     memberName,
     memberSessionId,
     activationEpoch,
+    role = 'worker',
+    securitySnapshot = null,
     ttlMs,
     authFilePath,
   } = {}) {
@@ -182,6 +193,7 @@ class SwarmMcpBridgeServer {
     if (!coordinatorSessionId || !memberName) {
       throw new Error('issueTurnGrant 需要 coordinatorSessionId 与 memberName');
     }
+    const normalizedRole = role === 'coordinator' && memberName === 'coordinator' ? 'coordinator' : 'worker';
     this.revokeMemberGrants(coordinatorSessionId, memberName);
 
     const token = crypto.randomBytes(32).toString('hex');
@@ -195,6 +207,9 @@ class SwarmMcpBridgeServer {
       memberName,
       memberSessionId: memberSessionId || '',
       activationEpoch: Number.isSafeInteger(activationEpoch) ? activationEpoch : 0,
+      role: normalizedRole,
+      securitySnapshot:
+        securitySnapshot && typeof securitySnapshot === 'object' ? { ...securitySnapshot } : null,
       issuedAt: this.now(),
       expiresAt: this.now() + ttl,
       authFilePath: filePath,
@@ -414,11 +429,20 @@ class SwarmMcpBridgeServer {
         return;
       }
       const tool = typeof payload.tool === 'string' ? payload.tool : '';
-      if (!BRIDGE_TOOLS.includes(tool)) {
+      const allowedTools = grant.role === 'coordinator' ? COORDINATOR_BRIDGE_TOOLS : BRIDGE_TOOLS;
+      if (!ALL_BRIDGE_TOOLS.includes(tool)) {
         this._sendJson(res, 400, {
           ok: false,
-          error: `未知工具 "${tool}"：仅支持 ${BRIDGE_TOOLS.join(' / ')}`,
+          error: `未知工具 "${tool}"：仅支持 ${allowedTools.join(' / ')}`,
           code: 'SWARM_BRIDGE_UNKNOWN_TOOL',
+        });
+        return;
+      }
+      if (!allowedTools.includes(tool)) {
+        this._sendJson(res, 403, {
+          ok: false,
+          error: `当前身份（${grant.role}）无权调用工具 "${tool}"`,
+          code: 'SWARM_BRIDGE_FORBIDDEN',
         });
         return;
       }
@@ -456,8 +480,39 @@ class SwarmMcpBridgeServer {
     if (this.closed || this.isDisposed()) {
       throw new BridgeHttpError(410, 'Swarm 控制器已释放', 'SWARM_BRIDGE_GONE');
     }
+    const isCoordinator = grant.role === 'coordinator' && grant.memberName === 'coordinator';
     const store = this.resolveStore(grant.coordinatorSessionId);
-    if (!store || store.closed) {
+
+    // 协调员的 swarm 工具支持在尚未建板时惰性拉起集群（如普通对话直接调用 add / models / status）
+    if (isCoordinator && tool === 'swarm') {
+      if (store && store.closed) {
+        throw new BridgeHttpError(410, 'Swarm 留言板已关闭', 'SWARM_BRIDGE_GONE');
+      }
+      if (typeof this.onSwarm !== 'function') {
+        throw new BridgeHttpError(501, 'swarm 管理工具未实现', 'SWARM_BRIDGE_NOT_IMPLEMENTED');
+      }
+      return this.onSwarm({
+        store: store || null,
+        member: store ? store.getMember('coordinator') : null,
+        grant,
+        callerName: 'coordinator',
+        authorName: 'coordinator',
+        securitySnapshot: grant.securitySnapshot || null,
+        args,
+      });
+    }
+
+    if (!store) {
+      if (isCoordinator) {
+        throw new BridgeHttpError(
+          404,
+          '当前会话尚未创建 Swarm 集群，请先调用 swarm({ action: "add", ... }) 拉起成员',
+          'SWARM_BRIDGE_NO_SWARM'
+        );
+      }
+      throw new BridgeHttpError(410, 'Swarm 留言板已关闭', 'SWARM_BRIDGE_GONE');
+    }
+    if (store.closed) {
       throw new BridgeHttpError(410, 'Swarm 留言板已关闭', 'SWARM_BRIDGE_GONE');
     }
     // 校验 3：成员存在且未 kill
@@ -465,8 +520,8 @@ class SwarmMcpBridgeServer {
     if (!member || member.killed) {
       throw new BridgeHttpError(403, `成员 "${grant.memberName}" 不存在或已被 kill`, 'SWARM_BRIDGE_FORBIDDEN');
     }
-    // 校验 4：激活代次一致（防止旧轮次 Token 越过新轮次）
-    if ((member.activationEpoch || 0) !== grant.activationEpoch) {
+    // 校验 4：Worker 激活代次一致（防止旧轮次 Token 越过新轮次；协调员靠单轮一次性 Token 绑定）
+    if (!isCoordinator && (member.activationEpoch || 0) !== grant.activationEpoch) {
       throw new BridgeHttpError(
         409,
         `Token 所属轮次已失效（epoch ${grant.activationEpoch} ≠ 当前 ${member.activationEpoch || 0}）`,
@@ -475,7 +530,15 @@ class SwarmMcpBridgeServer {
     }
     // 身份防伪：callerName / authorName 一律取服务端 grant.memberName
     const callerName = grant.memberName;
-    const context = { store, member, grant, callerName, authorName: callerName, args };
+    const context = {
+      store,
+      member,
+      grant,
+      callerName,
+      authorName: callerName,
+      securitySnapshot: grant.securitySnapshot || null,
+      args,
+    };
 
     if (tool === 'read_board') {
       if (typeof this.onReadBoard !== 'function') {
@@ -484,14 +547,25 @@ class SwarmMcpBridgeServer {
       return this.onReadBoard(context);
     }
 
+    if (tool === 'swarm_wait') {
+      if (!isCoordinator) {
+        throw new BridgeHttpError(403, '仅协调员可调用 swarm_wait', 'SWARM_BRIDGE_FORBIDDEN');
+      }
+      if (typeof this.onSwarmWait !== 'function') {
+        throw new BridgeHttpError(501, 'swarm_wait 未实现', 'SWARM_BRIDGE_NOT_IMPLEMENTED');
+      }
+      return this.onSwarmWait(context);
+    }
+
     // 校验 5：发帖前置条件
     if (store.state?.done) {
       throw new BridgeHttpError(409, 'Swarm 已结项（[done]），禁止继续发帖', 'SWARM_BRIDGE_DONE');
     }
-    if (grant.grantState.postCount >= this.maxPostsPerTurn) {
+    const postLimit = isCoordinator ? this.maxCoordinatorPostsPerTurn : this.maxPostsPerTurn;
+    if (grant.grantState.postCount >= postLimit) {
       throw new BridgeHttpError(
         429,
-        `本轮发帖已达上限 ${this.maxPostsPerTurn} 条，请整合内容后结束本轮`,
+        `本轮发帖已达上限 ${postLimit} 条，请整合内容后结束本轮`,
         'SWARM_BRIDGE_POST_LIMIT'
       );
     }
@@ -514,10 +588,13 @@ class SwarmMcpBridgeServer {
 
 module.exports = {
   MAX_POSTS_PER_TURN,
+  MAX_COORDINATOR_POSTS_PER_TURN,
   MAX_BODY_BYTES,
   DEFAULT_GRANT_TTL_MS,
   DEFAULT_MAX_CONCURRENT_PER_GRANT,
   BRIDGE_TOOLS,
+  COORDINATOR_BRIDGE_TOOLS,
+  ALL_BRIDGE_TOOLS,
   BridgeHttpError,
   SwarmMcpBridgeServer,
   writeAuthFileAtomic,

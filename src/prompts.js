@@ -242,6 +242,57 @@ function buildCoordinatorSkillInjection({
   ].join('\n');
 }
 
+/**
+ * 为运行在 ACP 通道的主会话协调员构建轻量引导前言。
+ * 仅在用户显式调用 `/swarm` 或跨引擎接力活跃集群时附加；普通无集群聊天不注入任何前言。
+ */
+function buildAgyCoordinatorPreamble({
+  sessionId = '',
+  panelUri = '',
+  graphUri = '',
+  bridgeServerName = 'dsh_swarm_coord',
+  isSlashCommand = false,
+  hasActiveSwarm = false,
+  activeMembers = [],
+  head = 0,
+} = {}) {
+  const sid = String(sessionId || '');
+  const resolvedPanel = panelUri || (sid ? buildSwarmResourceUri(sid) : '');
+  const resolvedGraph = graphUri || (sid ? buildSwarmResourceUri(sid, 'graph') : '');
+  const srv =
+    typeof bridgeServerName === 'string' && bridgeServerName.trim()
+      ? bridgeServerName.trim()
+      : 'dsh_swarm_coord';
+
+  if (isSlashCommand) {
+    return [
+      '<swarm_acp_coordinator>',
+      '你现在作为 Swarm 集群协调员（`coordinator`）响应用户的 `/swarm` 任务。协作面板：`' + resolvedPanel + '` ｜ 拓扑图：`' + resolvedGraph + '`',
+      '请使用已挂载的 MCP 服务 `' + srv + '` 提供的 4 个标准工具协同调度：',
+      '1. `swarm`：`models` 查看可用模型白名单；`add` 拉起原生 DSH 队友或 `agy-acp/*` 队友（派单 brief 须 100% 自包含、含目标文件绝对路径与验收标准；只读架构师/审查员传 `agy_mode: "plan"`，编码施工传 `agy_mode: "accept-edits"`）；`status` / `model` / `kill` / `title` / `channel` 管理集群。',
+      '2. `read_board`：增量阅读公共留言板与花名册状态。',
+      '3. `post_message`：以 `@coordinator` 发帖（写 `@成员名` 唤醒对方；收尾时务必先 `kill` 所有活跃 Worker 再发 `[done] <总结>`）。',
+      '4. `swarm_wait`：派完单后调用 `swarm_wait`（或在最后一次 `add` 传 `wait: true`）登记等待屏障；返回 `parked` 后请**不要再调任何工具**，简短告知用户已派单并结束本轮回复，队友完成后系统会自动唤醒你。',
+      '</swarm_acp_coordinator>',
+    ].join('\n');
+  }
+
+  if (hasActiveSwarm) {
+    const rosterLine =
+      Array.isArray(activeMembers) && activeMembers.length > 0
+        ? '当前活跃成员：' + activeMembers.join(', ')
+        : '当前尚无活跃 Worker';
+    return [
+      '<swarm_acp_coordinator_sync>',
+      '当前主会话已有进行中的 Swarm 集群（' + rosterLine + '，最新留言 #' + head + '，面板：' + resolvedPanel + '）。',
+      '如需查看最新进度或继续调度，请先通过 MCP 服务 `' + srv + '` 调用 `read_board` 或 `swarm{action:"status"}` 同步态势，避免重复创建同名成员。',
+      '</swarm_acp_coordinator_sync>',
+    ].join('\n');
+  }
+
+  return '';
+}
+
 module.exports = {
   AGY_ACP_SKILL_SECTION,
   buildCoordinatorSkillContent,
@@ -250,4 +301,5 @@ module.exports = {
   buildWorkerSystemPrompt,
   buildAgyWorkerPromptEnvelope,
   buildCoordinatorSkillInjection,
+  buildAgyCoordinatorPreamble,
 };

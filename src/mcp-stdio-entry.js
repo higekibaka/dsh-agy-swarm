@@ -23,7 +23,7 @@ const process = require('node:process');
 const { Buffer } = require('node:buffer');
 
 const SERVER_NAME = 'dsh_swarm_bridge';
-const SERVER_VERSION = '0.3.1';
+const SERVER_VERSION = '0.4.0';
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 const HTTP_TIMEOUT_MS = 60 * 1000;
@@ -63,6 +63,144 @@ const TOOL_DEFINITIONS = Object.freeze([
     },
   },
 ]);
+
+const COORDINATOR_TOOL_DEFINITIONS = Object.freeze([
+  {
+    name: 'swarm',
+    description:
+      'Manage a DeepSeek Harness Swarm multi-agent cluster on a shared #seq message board. ' +
+      'Use this whenever the user asks to spin up a swarm/team or parallelize complex multi-module work. ' +
+      'Actions: models (list available native & agy-acp models), status, add (spawn native or agy-acp workers), ' +
+      'model (switch worker model), kill (stop worker), title, channel.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'models', 'add', 'model', 'kill', 'title', 'channel'],
+          description: 'Operation: status, models, add, model, kill, title, or channel.',
+        },
+        name: {
+          type: 'string',
+          description: 'Member roster name (for add, model, kill) or base prefix when n > 1 / tasks is set.',
+        },
+        brief: {
+          type: 'string',
+          description: 'Self-contained assignment posted as @<name> on the board when adding a worker.',
+        },
+        model: {
+          type: 'string',
+          description:
+            'Optional model ("provider/model", e.g. "provider/model-id" or "agy-acp/<model>"). ' +
+            'Omit on add to inherit the coordinator model; call action:"models" to inspect allowed models.',
+        },
+        agy_mode: {
+          type: 'string',
+          enum: ['plan', 'accept-edits', 'auto', 'default'],
+          description:
+            'Optional mode for agy-acp workers (use "plan" for read-only architects/reviewers, "accept-edits" for builders). Do not pass for native DSH workers.',
+        },
+        workspace: {
+          type: 'string',
+          enum: ['inherit', 'share'],
+          description: 'Workspace mode for add: inherit (default) or share (git worktree, native workers only).',
+        },
+        n: { type: 'integer', minimum: 1, description: 'Number of homogeneous copies (<name>-1 .. <name>-<n>).' },
+        tasks: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Per-worker task shards (<name>-1 .. <name>-<k>) combined with brief.',
+        },
+        channels: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Initial #channels to subscribe newly added worker(s) to (main is always included).',
+        },
+        title: { type: 'string', description: 'Short swarm title for the UI (for action:"title").' },
+        all: { type: 'boolean', description: 'List every configured model across providers (for action:"models").' },
+        channel_action: {
+          type: 'string',
+          enum: ['create', 'subscribe', 'unsubscribe', 'list', 'archive'],
+          description: 'Sub-action when action:"channel".',
+        },
+        channel: { type: 'string', description: 'Channel name (without #) when action:"channel".' },
+        topic: { type: 'string', description: 'Optional channel topic when creating a channel.' },
+        member: { type: 'string', description: 'Target member name for channel subscribe/unsubscribe.' },
+        wait: {
+          type: 'boolean',
+          description:
+            'Only for action:"add": after dispatching members, immediately register a sleep barrier like swarm_wait. Then finish your reply without more tool calls.',
+        },
+        wait_for: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional member names (or group prefixes) to wait for before waking coordinator.',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'read_board',
+    description:
+      'Read the shared Swarm message board (oldest first). Pass the highest seq you have read as `since` for incremental reads. ' +
+      'Use status:true for the member roster; inbox_only:true returns only messages that @mention coordinator.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        since: { type: 'integer', minimum: 0, description: 'Return messages with seq > since.' },
+        limit: { type: 'integer', minimum: 1, maximum: 500, description: 'Max messages (default 20).' },
+        seqs: { type: 'array', items: { type: 'integer' }, description: 'Exact message seqs to fetch.' },
+        channel: { type: 'string', description: 'Optional single channel filter (without #).' },
+        status: { type: 'boolean', description: 'Return roster / cursor status instead of messages.' },
+        inbox_only: { type: 'boolean', description: 'Only messages whose doorbell targets coordinator.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'post_message',
+    description:
+      'Post a message to the shared Swarm board as @coordinator. Include @<name> (or @<group-prefix>, @#<channel>, @all) ' +
+      'to wake workers. To conclude the swarm cleanly, first kill all active workers via swarm{action:"kill"}, then post "[done] <summary>".',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Message body. Mention @recipient to deliver it, or start with [done] after killing workers to finish.' },
+        channel: { type: 'string', description: 'Target channel (defaults to main).' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'swarm_wait',
+    description:
+      'Register a zero-cost sleep barrier for @coordinator and park until workers @coordinator (or all wait_for targets finish). ' +
+      'Returns immediately if unread messages already exist; otherwise returns status:"parked" — immediately stop calling tools and send a brief reply to end your turn so the host can wake you automatically when teammates report back.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        since: { type: 'integer', minimum: 0, description: 'Wait for messages with seq > since.' },
+        mentions_only: {
+          type: 'boolean',
+          description: 'Defaults to true (wake only on @coordinator / @all / @#subscribed-channel).',
+        },
+        wait_for: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional member names or group prefixes to wait for before waking.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+]);
+
+function getToolDefinitionsForRole(role) {
+  return role === 'coordinator' ? COORDINATOR_TOOL_DEFINITIONS : TOOL_DEFINITIONS;
+}
 
 const TOOL_NAMES = new Set(TOOL_DEFINITIONS.map((tool) => tool.name));
 
@@ -181,6 +319,15 @@ function createMcpStdioSession(options = {}) {
   if (!writable || typeof writable.write !== 'function') {
     throw new TypeError('createMcpStdioSession 需要 writable 流');
   }
+  const role = options.role === 'coordinator' ? 'coordinator' : 'worker';
+  const serverName =
+    typeof options.serverName === 'string' && options.serverName.trim()
+      ? options.serverName.trim()
+      : role === 'coordinator'
+        ? 'dsh_swarm_coord'
+        : SERVER_NAME;
+  const roleTools = getToolDefinitionsForRole(role);
+  const roleToolNames = new Set(roleTools.map((tool) => tool.name));
   const resolveAuth =
     typeof options.resolveAuth === 'function'
       ? options.resolveAuth
@@ -224,7 +371,7 @@ function createMcpStdioSession(options = {}) {
     send({ jsonrpc: '2.0', id: id === undefined ? null : id, error: { code, message } });
 
   async function callTool(name, args) {
-    if (!TOOL_NAMES.has(name)) return toolErrorResult(`未知工具 "${name}"`);
+    if (!roleToolNames.has(name)) return toolErrorResult(`未知工具 "${name}"`);
     let auth;
     try {
       auth = await resolveAuth();
@@ -278,9 +425,11 @@ function createMcpStdioSession(options = {}) {
                 ? params.protocolVersion
                 : DEFAULT_PROTOCOL_VERSION,
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+            serverInfo: { name: serverName, version: SERVER_VERSION },
             instructions:
-              'Swarm 留言板桥：read_board 读板，post_message 发帖（带 @收件人 才会唤醒对方）。',
+              role === 'coordinator'
+                ? 'DSH Swarm 协调员桥：随时可调用 swarm（models/add/status/model/kill/title/channel）组建并管理多智能体协作集群（支持原生模型与 agy-acp 模型混派）；派单后调用 swarm_wait 登记等待并立即结束本轮回复即可零消耗休眠，队友完成并 @coordinator 后宿主会自动唤醒你；收尾时先 kill 所有活跃成员再 post_message("[done] ...").'
+                : 'Swarm 留言板桥：read_board 读板，post_message 发帖（带 @收件人 才会唤醒对方）。',
           });
         }
         return;
@@ -288,7 +437,7 @@ function createMcpStdioSession(options = {}) {
         if (hasId) respond(id, {});
         return;
       case 'tools/list':
-        if (hasId) respond(id, { tools: TOOL_DEFINITIONS.map((tool) => ({ ...tool })) });
+        if (hasId) respond(id, { tools: roleTools.map((tool) => ({ ...tool })) });
         return;
       case 'tools/call': {
         if (!hasId) return;
@@ -427,7 +576,7 @@ function createMcpStdioSession(options = {}) {
 }
 
 function parseCliArgs(argv) {
-  const result = { authFile: '' };
+  const result = { authFile: '', role: '', serverName: '' };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--auth-file' && index + 1 < argv.length) {
@@ -435,6 +584,16 @@ function parseCliArgs(argv) {
       index += 1;
     } else if (typeof arg === 'string' && arg.startsWith('--auth-file=')) {
       result.authFile = arg.slice('--auth-file='.length);
+    } else if (arg === '--role' && index + 1 < argv.length) {
+      result.role = argv[index + 1];
+      index += 1;
+    } else if (typeof arg === 'string' && arg.startsWith('--role=')) {
+      result.role = arg.slice('--role='.length);
+    } else if (arg === '--server-name' && index + 1 < argv.length) {
+      result.serverName = argv[index + 1];
+      index += 1;
+    } else if (typeof arg === 'string' && arg.startsWith('--server-name=')) {
+      result.serverName = arg.slice('--server-name='.length);
     }
   }
   return result;
@@ -443,6 +602,8 @@ function parseCliArgs(argv) {
 function runCli() {
   const cli = parseCliArgs(process.argv.slice(2));
   const authFile = cli.authFile || process.env.DSH_SWARM_BRIDGE_AUTH_FILE || '';
+  const role = cli.role || process.env.DSH_SWARM_BRIDGE_ROLE || 'worker';
+  const serverName = cli.serverName || process.env.DSH_SWARM_BRIDGE_SERVER_NAME || '';
   if (!authFile) {
     process.stderr.write('[dsh_swarm_bridge] 缺少 --auth-file <path>\n');
     process.exitCode = 2;
@@ -451,6 +612,8 @@ function runCli() {
     readable: process.stdin,
     writable: process.stdout,
     authFile,
+    role,
+    serverName,
     onError: (err) => {
       try {
         process.stderr.write('[dsh_swarm_bridge] ' + (err?.message || String(err)) + '\n');
@@ -472,6 +635,8 @@ module.exports = {
   SERVER_NAME,
   SERVER_VERSION,
   TOOL_DEFINITIONS,
+  COORDINATOR_TOOL_DEFINITIONS,
+  getToolDefinitionsForRole,
   createMcpStdioSession,
   defaultHttpRequest,
   readAuthFile,

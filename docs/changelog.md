@@ -1,5 +1,17 @@
 # 变更日志
 
+## [0.4.0] - 2026-12-06
+
+### 新增 · ACP 主会话协调员支持（免 `/swarm` 随时拉起集群）
+
+- **角色化协调员 MCP 桥**：扩展 `src/mcp-bridge-server.js` 与 `src/mcp-stdio-entry.js` 支持 `role: 'coordinator' | 'worker'`（`--role coordinator` 暴露 `swarm` / `read_board` / `post_message` / `swarm_wait` 四工具 Schema 及说明，Worker 仍仅限 `read_board` / `post_message` 且调用管理接口返回 `403`）；协调员调 `swarm` 支持未建板时惰性拉起集群。
+- **常驻免 `/swarm` 挂载与零噪音体验**：通过 `ctx.agyAcp.registerChatTurnProvider` 为 ACP 主会话按会话派生稳定唯一的 `dsh_swarm_coord_<8hex>` 服务名与固定 `authFilePath`（每轮刷新一次性 Bearer Token，轮次结束立即吊销删文件），在普通对话里直接说话即可拉起集群且零多余前缀噪音、不触发多余 `resumeSession`；同时放开 `/swarm <任务>` 命令对 `agy-acp/*` 主会话的限制，支持混合派发原生 DSH Worker 与 `agy-acp/*` 队友。
+- **异步休眠防丢门铃与安全单调收紧**：
+  - ACP 协调员调用 `swarm_wait` / `swarm{action:"add", wait:true}` 登记等待屏障并返回 `parked_for_acp`，在本轮流式收尾期间维持 `working` 状态；忙碌窗口收到的门铃跳过无效 `live.inject` 落入 `pendingWakeup`，待本轮变 `idle` 后自动投递受控 `[swarm]` relay 唤醒；
+  - 每轮同步捕获主会话 `planMode` / `sandboxMode` 安全快照并与实时状态单调取严（`/plan` 或 `read-only` 下派出的原生 Worker 锁死 `read-only`、ACP Worker 锁死 `plan`，杜绝借刀越权），禁止 ACP 协调员传 `fork: true`；
+  - 支持主会话在原生模型与 `agy-acp/*` 间热切换并续接同一留言板（自动注入单次态势同步前言），协调员发 `[done]` 触发完整结项清理。
+- **补齐回归测试**：`test/swarm-agy-acp.test.mjs` 新增测试 17～19，完整覆盖免 `/swarm` 混派、异步休眠防丢门铃、Worker 403 隔离、Plan/只读防提权、`fork` 拒绝、`[done]` 结项与跨引擎热切。
+
 ## [0.3.1] - 2026-12-04
 
 ### 修复 · 桌面端 Plan 模式隔离读取、多 ACP 成员 MCP 桥冲突与自动归档乒乓

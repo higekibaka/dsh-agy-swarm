@@ -54,6 +54,7 @@ const {
   buildWorkerSystemPrompt,
   buildAgyWorkerPromptEnvelope,
   buildCoordinatorSkillInjection,
+  buildAgyCoordinatorPreamble,
 } = require('./src/prompts.js');
 
 const runtime = require('./runtime.js');
@@ -104,6 +105,8 @@ function normalizeWorkspaceMode(raw) {
 
 /** Swarm 专属 Stdio MCP 桥服务名（在 AGY ACP 中工具名形如 mcp_dsh_swarm_bridge_post_message）。 */
 const SWARM_MCP_SERVER_NAME = 'dsh_swarm_bridge';
+/** ACP 主会话协调员专属 Stdio MCP 桥服务名前缀（派生为 dsh_swarm_coord_<8hex>）。 */
+const SWARM_COORD_MCP_SERVER_NAME = 'dsh_swarm_coord';
 const AGY_WORKER_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const MCP_STDIO_ENTRY = path.join(__dirname, 'src', 'mcp-stdio-entry.js');
 const AGY_PROGRESS_THROTTLE_MS = 500;
@@ -521,6 +524,10 @@ function mergeAgyUsage(previous, lastTurnTokens) {
 const SWARM_BRIDGE_TOOL_NAMES = Object.freeze(['read_board', 'post_message']);
 const SWARM_BRIDGE_TOOL_NAME_SET = new Set(SWARM_BRIDGE_TOOL_NAMES);
 
+/** ACP 主会话协调员 MCP 桥暴露的全部工具名（与 `src/mcp-bridge-server.js` 的 COORDINATOR_BRIDGE_TOOLS 一致）。 */
+const SWARM_COORD_TOOL_NAMES = Object.freeze(['swarm', 'read_board', 'post_message', 'swarm_wait']);
+const SWARM_COORD_TOOL_NAME_SET = new Set(SWARM_COORD_TOOL_NAMES);
+
 /** 精确允许自动放行的默认留言板桥工具名（保留导出供兼容调用与单测）。 */
 const SWARM_BRIDGE_AUTO_APPROVE_TOOLS = Object.freeze([
   `mcp_${SWARM_MCP_SERVER_NAME}_read_board`,
@@ -568,6 +575,31 @@ function makeSwarmBridgeServerName({
 }
 
 /**
+ * 为运行在 ACP 通道的主会话协调员派生稳定唯一的 MCP 服务名：`dsh_swarm_coord_<8位小写十六进制>`。
+ *
+ * 同一主会话在 `(coordinatorSessionId, nodePath, authFilePath)` 不变时跨轮派生完全相同的服务名，
+ * 使 `AgyAcpService._acquireSession` 的 `mcpSignature` 稳定命中缓存，避免每轮触发 `session/resume`。
+ *
+ * @param {object} [params]
+ * @returns {string}
+ */
+function makeSwarmCoordServerName({
+  coordinatorSessionId = '',
+  nodePath = '',
+  authFilePath = '',
+} = {}) {
+  const hasIdentity = Boolean(coordinatorSessionId || nodePath || authFilePath);
+  const suffix = hasIdentity
+    ? crypto
+        .createHash('sha256')
+        .update(`${coordinatorSessionId}\u0000${nodePath}\u0000${authFilePath}`)
+        .digest('hex')
+        .slice(0, 8)
+    : crypto.randomBytes(4).toString('hex');
+  return `${SWARM_COORD_MCP_SERVER_NAME}_${suffix}`;
+}
+
+/**
  * 归一化一个可能的 MCP 参数槽位（`args` / `rawInput`）。
  *
  * @param {unknown} raw 原始槽位值
@@ -611,21 +643,9 @@ function collectBridgeFieldValues(payload, fields) {
 }
 
 /**
- * 构造绑定到指定 MCP 桥服务名的严格白名单判定闭包（fail-closed）。
- *
- * 两种形态都接受，其余一律拒绝：
- * 1. 直连名：精确等于 `mcp_${serverName}_read_board` / `mcp_${serverName}_post_message`，
- *    任何前缀相近、裸固定名（当 `serverName` 为成员专属名时）、其他随机名或额外追加后缀都不放行；
- * 2. 包装名：`call_mcp_tool` 且 `args` / `rawInput` 中解析出的服务名精确等于 `serverName`、
- *    工具名精确属于 `read_board` / `post_message`；双源冲突、同对象别名冲突、非法 JSON、
- *    空串或空白、任一侧非字符串都判该次调用不可信并拒绝。
- *
- * 若 `serverName` 缺失或非法，返回恒为 `false` 的 fail-closed 判定函数。
- *
- * @param {unknown} expectedServerName 本轮签发的 MCP 桥服务名
- * @returns {(name: unknown, toolCall?: unknown) => boolean} 是否可以自动放行
+ * 内部共享工厂：构造绑定到指定 MCP 服务名与精确工具集合的 fail-closed 白名单判定闭包。
  */
-function createSwarmBridgeToolMatcher(expectedServerName) {
+function _createSwarmMcpToolMatcher(expectedServerName, allowedToolNames, allowedToolNameSet) {
   if (
     typeof expectedServerName !== 'string' ||
     !SWARM_MCP_SERVER_NAME_RE.test(expectedServerName)
@@ -633,9 +653,9 @@ function createSwarmBridgeToolMatcher(expectedServerName) {
     return () => false;
   }
   const directApproveSet = new Set(
-    SWARM_BRIDGE_TOOL_NAMES.map((tool) => `mcp_${expectedServerName}_${tool}`)
+    allowedToolNames.map((tool) => `mcp_${expectedServerName}_${tool}`)
   );
-  return function matchSwarmBridgeToolName(name, toolCall) {
+  return function matchSwarmMcpToolName(name, toolCall) {
     if (typeof name !== 'string' || name === '') return false;
     if (directApproveSet.has(name)) return true;
     if (name !== ACP_MCP_WRAPPER_TOOL) return false;
@@ -663,8 +683,136 @@ function createSwarmBridgeToolMatcher(expectedServerName) {
     if (servers.size !== 1 || tools.size !== 1) return false;
     const [serverName] = servers;
     const [toolName] = tools;
-    return serverName === expectedServerName && SWARM_BRIDGE_TOOL_NAME_SET.has(toolName);
+    return serverName === expectedServerName && allowedToolNameSet.has(toolName);
   };
+}
+
+/**
+ * 构造绑定到指定 MCP 桥服务名的严格白名单判定闭包（fail-closed，Worker 仅放行 read_board / post_message）。
+ *
+ * @param {unknown} expectedServerName 本轮签发的 MCP 桥服务名
+ * @returns {(name: unknown, toolCall?: unknown) => boolean} 是否可以自动放行
+ */
+function createSwarmBridgeToolMatcher(expectedServerName) {
+  return _createSwarmMcpToolMatcher(
+    expectedServerName,
+    SWARM_BRIDGE_TOOL_NAMES,
+    SWARM_BRIDGE_TOOL_NAME_SET
+  );
+}
+
+/**
+ * 构造绑定到指定主会话协调员 MCP 服务名的严格白名单判定闭包（fail-closed，仅放行 swarm / read_board / post_message / swarm_wait）。
+ *
+ * @param {unknown} expectedServerName 本轮签发的协调员 MCP 桥服务名
+ * @returns {(name: unknown, toolCall?: unknown) => boolean} 是否可以自动放行
+ */
+function createSwarmCoordToolMatcher(expectedServerName) {
+  return _createSwarmMcpToolMatcher(
+    expectedServerName,
+    SWARM_COORD_TOOL_NAMES,
+    SWARM_COORD_TOOL_NAME_SET
+  );
+}
+
+/**
+ * 严格判定一条 DSH 消息是否是由本会话 Swarm 控制器投递给协调员的合法门铃中继消息。
+ * 供 `AgyAcpAdapter` 的 `acceptMessage` 回调使用：只放行本会话授权的 `[swarm]` relay，
+ * 绝不放宽对任意 `agent-message` 或其他宿主注入消息的过滤。
+ *
+ * @param {unknown} msg 候选 DSH 消息
+ * @param {string} coordinatorSessionId 当前主会话 ID
+ * @returns {boolean}
+ */
+function isCoordinatorRelayMessageForSession(msg, coordinatorSessionId) {
+  if (typeof coordinatorSessionId !== 'string' || !coordinatorSessionId) return false;
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return false;
+  if (msg.role !== 'user') return false;
+  const src = msg.source;
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return false;
+  if (src.kind !== 'agent-message' || src.form !== 'relay') return false;
+  if (src.senderSessionId !== coordinatorSessionId) return false;
+  if (typeof msg.content === 'string') {
+    return msg.content.startsWith('[swarm]');
+  }
+  if (!Array.isArray(msg.content) || msg.content.length === 0) return false;
+  if (!msg.content.every((b) => b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string')) {
+    return false;
+  }
+  return msg.content[0].text.startsWith('[swarm]');
+}
+
+const ACP_REMINDER_TAG_RE = /<\/?system-reminder\s*>/gi;
+const ACP_RUNTIME_CONTEXT_RE =
+  /Current runtime context\. This snapshot supersedes earlier runtime-context snapshots\.[\s\S]*$/gi;
+
+function _stripAcpRemindersChunk(raw, state) {
+  if (typeof raw !== 'string' || !raw) return '';
+  let out = '';
+  let lastIndex = 0;
+  ACP_REMINDER_TAG_RE.lastIndex = 0;
+  let match;
+  while ((match = ACP_REMINDER_TAG_RE.exec(raw)) !== null) {
+    if (state.depth === 0 && match.index > lastIndex) {
+      out += raw.slice(lastIndex, match.index);
+    }
+    if (match[0].startsWith('</')) {
+      if (state.depth > 0) state.depth -= 1;
+    } else {
+      state.depth += 1;
+    }
+    lastIndex = ACP_REMINDER_TAG_RE.lastIndex;
+  }
+  if (state.depth === 0 && lastIndex < raw.length) {
+    out += raw.slice(lastIndex);
+  }
+  return out.replace(ACP_RUNTIME_CONTEXT_RE, '').trim();
+}
+
+function _hasNonEmptyAcpMessageContent(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  const state = { depth: 0 };
+  if (typeof msg.content === 'string') {
+    return _stripAcpRemindersChunk(msg.content, state).length > 0;
+  }
+  if (!Array.isArray(msg.content)) return false;
+  for (const part of msg.content) {
+    if (!part || typeof part !== 'object') continue;
+    if (part.type === 'text' && typeof part.text === 'string') {
+      if (_stripAcpRemindersChunk(part.text, state).length > 0) return true;
+    } else if (state.depth === 0 && (part.type === 'image' || part.type === 'file')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 判断非空 `turnContext.messages` 当前轮次尾部是否确实存在可投递给 ACP 的输入
+ * （真实用户发言或本会话授权 `[swarm]` relay，且去除 `<system-reminder>` 后非空）。
+ * 防止空轮/未授权消息轮次提前消费 `pendingCommandInjections` 或重置热切态势同步标记。
+ */
+function hasDeliverableAcpTurnInput(messages, coordinatorSessionId) {
+  if (!Array.isArray(messages) || messages.length === 0) return true;
+  const requireExplicitSource = messages.some(
+    (m) => m && typeof m === 'object' && m.source && typeof m.source === 'object'
+  );
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== 'object') continue;
+    if (msg.role === 'assistant' || msg.role === 'tool') return false;
+    if (msg.role !== 'user') continue;
+    let accepted = false;
+    if (msg.source && typeof msg.source === 'object') {
+      accepted =
+        msg.source.kind === 'user' || isCoordinatorRelayMessageForSession(msg, coordinatorSessionId);
+    } else if (!requireExplicitSource) {
+      accepted = msg.source === undefined || msg.source === null;
+    }
+    if (!accepted) continue;
+    return _hasNonEmptyAcpMessageContent(msg);
+  }
+  return false;
 }
 
 /** 兼容默认固定桥服务名 `dsh_swarm_bridge` 的白名单判定导出。 */
@@ -927,6 +1075,39 @@ function readCallerPlanMode(ctx, agent) {
 }
 
 const SANDBOX_RANK = Object.freeze({ 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 });
+
+/** 单调收紧：从两个沙盒档位中取更严格者（read-only < workspace-write < danger-full-access）。 */
+function stricterSandboxMode(a, b) {
+  const validA = typeof a === 'string' && Object.hasOwn(SANDBOX_RANK, a) ? a : null;
+  const validB = typeof b === 'string' && Object.hasOwn(SANDBOX_RANK, b) ? b : null;
+  if (validA && validB) {
+    return SANDBOX_RANK[validA] <= SANDBOX_RANK[validB] ? validA : validB;
+  }
+  return validA || validB || null;
+}
+
+/** 检测宿主上下文是否挂载了 planMode 或 sessionProjections 服务（任何读取抛错视为存在以保持 fail-closed）。 */
+function hasPlanModeSource(ctx, agent) {
+  for (const name of ['planMode', 'sessionProjections']) {
+    try {
+      const fromAgent =
+        agent?.ctx && typeof agent.ctx.get === 'function'
+          ? agent.ctx.get(name)
+          : agent?.ctx?.[name];
+      if (fromAgent !== null && fromAgent !== undefined) return true;
+    } catch {
+      return true;
+    }
+    try {
+      const fromCtx =
+        ctx && typeof ctx.get === 'function' ? ctx.get(name) : ctx?.[name];
+      if (fromCtx !== null && fromCtx !== undefined) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * 根据父会话策略推导外部 agy-acp 运行模式与权限夹逼。
@@ -1757,6 +1938,10 @@ class SwarmHostController {
     this.pendingCommandInjections = new Map();
     /** 轻量队列 ID 镜像（sessionId -> { 'next-turn': string[], 'next-step': string[] }），用于跟踪 QueueDock 编辑/移除。 */
     this.pendingInboxMirrors = new Map();
+    /** 缓存解析出的纯 Node 可执行文件路径，避免每个 ACP 轮次重复扫描文件系统。 */
+    this._cachedNodePath = '';
+    /** 记录每个主会话最近一次协调员工具执行引擎（'dsh' | 'acp'），用于识别原生↔ACP 热切换态势同步。 */
+    this._lastCoordinatorRouteEngine = new Map();
   }
 
   /** 热更新运行期配置（设置页保存 / loader/volatile-update）：不改动既有成员。 */
@@ -1830,6 +2015,7 @@ class SwarmHostController {
     this.agyTurns.clear();
     this.pendingCommandInjections.clear();
     this.pendingInboxMirrors.clear();
+    this._lastCoordinatorRouteEngine.clear();
     await this._closeMcpBridge();
     this.stores.dispose();
   }
@@ -1992,6 +2178,11 @@ class SwarmHostController {
    */
   consumeCommandSkillInjectionForStep(agent, decisionMessages = [], claimedMessages = []) {
     if (this.disposed) return null;
+    // 运行在 agy-acp 通道的主会话由 prepareAcpCoordinatorTurn 消费 pendingCommandInjections
+    // 并通过 ACP promptPreamble 注入轻量引导；agent/pre-step 不得提前删掉该待消费标记。
+    if (agent && isAgyModelRoute(readAgentModelRoute(agent))) {
+      return null;
+    }
     const allCandidates = [];
     const seenMsgIds = new Set();
     for (const list of [decisionMessages, claimedMessages]) {
@@ -3264,6 +3455,15 @@ class SwarmHostController {
       );
       return lines.join('\n');
     }
+    if (options.agyCoordinator === true) {
+      lines.push(
+        '',
+        '处理完毕后：若需继续协作请通过 Swarm MCP 工具调用 post_message / swarm 派单，并在需要等待队友时调用 swarm_wait{since: ' +
+          store.state.head +
+          ', mentions_only: true}（返回 parked 后不要再调用任何工具，简短回复用户并结束本轮即可零消耗休眠）；若全部完成请先 kill 活跃 Worker 再 post_message("[done] ...")。'
+      );
+      return lines.join('\n');
+    }
     lines.push(
       '',
       '处理完毕后，若需回复同伴请调用 post_message（带 @名字），无后续工作时调用 swarm_wait{since: ' +
@@ -3290,9 +3490,19 @@ class SwarmHostController {
    */
   _notifyBusyMemberNextStep(store, member, message) {
     if (this.disposed || store.state.done || !member || member.killed) return false;
+    if (member.backend === AGY_BACKEND) {
+      store.markPendingWakeup(member.name);
+      return false;
+    }
     const agentsSvc = this.ctx?.get?.('agents') || this.ctx?.agents;
     const live =
       this.liveHandles.get(member.sessionId)?.agent || agentsSvc?.get?.(member.sessionId);
+    // 主会话协调员运行在 agy-acp 路由时没有 DSH nextStep 边界，live.inject 会被单步 ACP 流吞掉；
+    // 跳过无效 inject，持久落盘 pendingWakeup，待本轮结束转 idle 时由 handleMemberIdle 补发唤醒。
+    if (live && isAgyModelRoute(readAgentModelRoute(live))) {
+      store.markPendingWakeup(member.name);
+      return false;
+    }
     if (!live || live.status !== 'running' || typeof live.inject !== 'function') {
       return false;
     }
@@ -3343,12 +3553,25 @@ class SwarmHostController {
       return { name: member.name, woken: false, reason: 'no_new_messages' };
     }
     const isAgy = member.backend === AGY_BACKEND;
+    let isAgyCoordinator = false;
+    if (!isAgy && member.role === 'coordinator') {
+      const agentsSvc = this.ctx?.get?.('agents') || this.ctx?.agents;
+      const coordAgent =
+        this.liveHandles.get(member.sessionId)?.agent || agentsSvc?.get?.(member.sessionId) || null;
+      const liveRoute = coordAgent ? readAgentModelRoute(coordAgent) : null;
+      isAgyCoordinator = liveRoute?.provider
+        ? isAgyModelRoute(liveRoute)
+        : isAgyModelRoute({ provider: member.provider, model: member.model });
+    }
     try {
       await this._deliverPromptToMember(
         store,
         member,
-        this._formatWakeText(store, began.batch, began.stalledMembers, { agy: isAgy }),
-        undefined,
+        this._formatWakeText(store, began.batch, began.stalledMembers, {
+          agy: isAgy,
+          agyCoordinator: isAgyCoordinator,
+        }),
+        store.coordinatorSessionId,
         isAgy
           ? { batch: began.batch, triggerAuthor: this._pickTriggerAuthor(store, member, began.batch) }
           : {}
@@ -3429,6 +3652,9 @@ class SwarmHostController {
       exec,
       createIfCoord
     );
+    if (callerName === 'coordinator' && exec?.isAcpCoordinatorBridge !== true) {
+      this._lastCoordinatorRouteEngine.set(coordinatorSessionId, 'dsh');
+    }
 
     if (action === 'status') {
       const boardStatus = store.readBoard(callerName, { status: true });
@@ -3519,6 +3745,7 @@ class SwarmHostController {
           targetIsAgy,
           requestIsAgy,
           args,
+          exec,
         });
       }
       const resolvedModel = await this.resolveRequestedModel(args?.model, callerRoute);
@@ -3649,7 +3876,7 @@ class SwarmHostController {
         `Swarm 委派深度超限：调用方有效深度 ${parentDepth}，派生子成员后为 ${childDepth}，超过上限 ${MAX_SWARM_DELEGATION_DEPTH}`
       );
     }
-    const delegatedPolicies = hintedAgy ? null : captureDelegatedPolicyOverrides(creatorAgent);
+    const delegatedPolicies = captureDelegatedPolicyOverrides(creatorAgent);
     const presetsSvc = this.ctx?.get?.('agentPresets') || this.ctx?.agentPresets;
     const composedPreset = presetsSvc?.composedPreset?.(creatorAgent?.ctx);
     const memberPresetRaw = composedPreset ?? creatorAgent?.session?.header?.agentPreset;
@@ -3658,7 +3885,7 @@ class SwarmHostController {
     // Validate the workspace mode before any await: an unsupported mode must
     // never reach a model catalog call, let alone a worktree or child session.
     const requestedWorkspace = normalizeWorkspaceMode(args.workspace);
-    // 在第一个 await 之前同步捕获父会话沙盒与 Plan 状态（仅在最终落入外部 agy-acp 分支时消费）。
+    // 在第一个 await 之前同步捕获父会话沙盒与 Plan 状态，并与 ACP 桥快照做单调收紧。
     let capturedSandboxMode = null;
     let capturedSandboxError = null;
     try {
@@ -3667,6 +3894,32 @@ class SwarmHostController {
       capturedSandboxError = err;
     }
     const capturedPlanMode = readCallerPlanMode(this.ctx, creatorAgent);
+    const snapshotSandboxMode =
+      typeof exec?.securitySnapshot?.sandboxMode === 'string' &&
+      Object.hasOwn(SANDBOX_RANK, exec.securitySnapshot.sandboxMode)
+        ? exec.securitySnapshot.sandboxMode
+        : null;
+    const effectivePlanMode = capturedPlanMode || Boolean(exec?.securitySnapshot?.planMode);
+    const effectiveSandboxMode = capturedSandboxError
+      ? null
+      : stricterSandboxMode(capturedSandboxMode, snapshotSandboxMode) || capturedSandboxMode;
+
+    const forkRaw = typeof args.fork === 'string' ? args.fork.trim().toLowerCase() : args.fork;
+    const forkRequested =
+      forkRaw !== undefined &&
+      forkRaw !== null &&
+      forkRaw !== false &&
+      forkRaw !== '' &&
+      forkRaw !== 'false';
+    if (
+      forkRequested &&
+      (exec?.isAcpCoordinatorBridge === true ||
+        (callerName === 'coordinator' && isAgyModelRoute(callerRoute)))
+    ) {
+      throw new Error(
+        'ACP 主会话协调员不支持 fork（ACP 完整工具轨迹运行在外部进程中，不能分叉残缺的 DSH 历史）；请去掉 fork 参数并在 brief 中写明完整上下文'
+      );
+    }
 
     const reservedNames = [];
     try {
@@ -3701,8 +3954,7 @@ class SwarmHostController {
             `当前宿主未安装或未启用 dsh-agy-acp 扩展（如 @local/dsh-agy-acp），无法拉起外部 ACP 成员 "${resolvedModel.modelDisplay}"；拒绝回落到原生 DSH Worker。`
           );
         }
-        const forkRaw = typeof args.fork === 'string' ? args.fork.trim().toLowerCase() : args.fork;
-        if (forkRaw !== undefined && forkRaw !== null && forkRaw !== false && forkRaw !== '' && forkRaw !== 'false') {
+        if (forkRequested) {
           throw new Error('agy-acp 外部成员不支持 fork（无法继承 DSH 会话历史），请去掉 fork 或改用 DSH 原生模型');
         }
         if (requestedWorkspace === 'share' && typeof this.config.workspacePrepare !== 'function') {
@@ -3719,8 +3971,8 @@ class SwarmHostController {
           throw capturedSandboxError;
         }
         agyPolicy = resolveAgyPolicy({
-          sandboxMode: capturedSandboxMode,
-          planMode: capturedPlanMode,
+          sandboxMode: effectiveSandboxMode,
+          planMode: effectivePlanMode,
           requestedMode: args.agy_mode,
         });
       } else {
@@ -3729,6 +3981,25 @@ class SwarmHostController {
         }
         if (!agentsSvc || typeof agentsSvc.create !== 'function') {
           throw new Error('宿主未提供 ctx.agents.create，无法创建 Swarm Worker 会话');
+        }
+        // 单调收紧原生 Worker 沙盒：与 ACP 桥快照取更严档位，且在 /plan 下锁死 read-only（杜绝借刀派生写权限原生 Worker）。
+        if (delegatedPolicies) {
+          if (snapshotSandboxMode) {
+            delegatedPolicies.sandboxMode =
+              stricterSandboxMode(delegatedPolicies.sandboxMode, snapshotSandboxMode) ||
+              snapshotSandboxMode;
+            delegatedPolicies.hasSecurityServices = true;
+          }
+          if (
+            exec?.isAcpCoordinatorBridge === true ||
+            exec?.securitySnapshot?.planMode === true ||
+            hasPlanModeSource(this.ctx, creatorAgent)
+          ) {
+            if (effectivePlanMode === true) {
+              delegatedPolicies.sandboxMode = 'read-only';
+              delegatedPolicies.hasSecurityServices = true;
+            }
+          }
         }
       }
 
@@ -4042,6 +4313,26 @@ class SwarmHostController {
             head: waitOutcome.head,
           };
         }
+        if (exec?.isAcpCoordinatorBridge === true) {
+          // ACP 主会话调用 add({ wait: true }) 后本轮仍需输出收尾文本，若宿主 Agent 仍在运行则保持 working，
+          // 保留 prepareWait 落盘的 waitSince/waitFor/wakeMode，待真正转 idle 时由 handleMemberIdle 落回 waiting 或补发唤醒。
+          if (callerAgent?.status === 'running') {
+            store.updateMemberRuntimeState(coordinatorSessionId, { state: 'working' });
+          }
+          this._wakeUnblockedWaiters(store);
+          return {
+            ...addResult,
+            status: 'parked',
+            waiting: true,
+            parked_for_acp: true,
+            since: waitOutcome.since,
+            wake_mode: waitOutcome.wakeMode,
+            wait_for: waitOutcome.waitFor || [],
+            head: waitOutcome.head,
+            next_step:
+              '等待屏障已登记。请勿再调用任何工具，直接向用户简短说明已派单并结束本轮回复，队友完成后系统会自动唤醒你。',
+          };
+        }
         if (typeof exec?.concludeTurn !== 'function') {
           throw new Error(
             '宿主未提供 exec.concludeTurn，swarm{action:"add", wait:true} 无法进入排他休眠（拒绝静默假休眠）'
@@ -4067,7 +4358,10 @@ class SwarmHostController {
   }
 
   async executePostMessageTool(args, exec) {
-    const { store, callerName } = this.resolveCaller(exec, false);
+    const { store, coordinatorSessionId, callerName } = this.resolveCaller(exec, false);
+    if (callerName === 'coordinator' && exec?.isAcpCoordinatorBridge !== true) {
+      this._lastCoordinatorRouteEngine.set(coordinatorSessionId, 'dsh');
+    }
     const outcome = store.postMessage(callerName, args.text, { channel: args.channel });
     const { message, head, markedDone } = outcome;
 
@@ -4141,12 +4435,241 @@ class SwarmHostController {
       isDisposed: () => this.disposed,
       onReadBoard: (context) => this._bridgeReadBoard(context),
       onPostMessage: (context) => this._bridgePostMessage(context),
+      onSwarm: (context) => this._bridgeSwarm(context),
+      onSwarmWait: (context) => this._bridgeSwarmWait(context),
     });
     return this.mcpBridge;
   }
 
-  /** 桥 read_board：身份固定取服务端 grant.memberName。 */
-  _bridgeReadBoard({ store, member, callerName, args }) {
+  /** 按 coordinatorSessionId 反查当前在线主会话 Agent（供 ACP 协调员 MCP 桥调用）。 */
+  _resolveCoordinatorAgentForBridge(coordinatorSessionId) {
+    if (typeof coordinatorSessionId !== 'string' || !coordinatorSessionId) return null;
+    let agentsSvc = null;
+    try {
+      agentsSvc = typeof this.ctx?.get === 'function' ? this.ctx.get('agents') : this.ctx?.agents;
+    } catch {
+      agentsSvc = null;
+    }
+    let live = null;
+    try {
+      live = agentsSvc?.get?.(coordinatorSessionId) || null;
+    } catch {
+      live = null;
+    }
+    if (!live) return null;
+    const resolvedId = live.id || live.session?.id || live.session?.header?.id || '';
+    if (resolvedId && resolvedId !== coordinatorSessionId) return null;
+    return live;
+  }
+
+  /** 桥 swarm：仅协调员 Grant 可达，反查真实主会话 Agent 并透传 securitySnapshot。 */
+  async _bridgeSwarm({ grant, args }) {
+    const coordId = grant?.coordinatorSessionId || '';
+    const coordAgent = this._resolveCoordinatorAgentForBridge(coordId);
+    if (!coordAgent) {
+      throw new Error(
+        `主会话协调员 (${coordId || 'unknown'}) 当前未加载，无法执行 swarm 操作`
+      );
+    }
+    return this.executeSwarmTool(args || {}, {
+      agent: coordAgent,
+      session: coordAgent.session,
+      isAcpCoordinatorBridge: true,
+      securitySnapshot: grant?.securitySnapshot || null,
+    });
+  }
+
+  /** 桥 swarm_wait：仅协调员 Grant 可达，缺省 since 自动取当前已读游标，返回 parked_for_acp。 */
+  async _bridgeSwarmWait({ store, grant, args }) {
+    const coordId = grant?.coordinatorSessionId || '';
+    const coordAgent = this._resolveCoordinatorAgentForBridge(coordId);
+    if (!coordAgent) {
+      throw new Error(
+        `主会话协调员 (${coordId || 'unknown'}) 当前未加载，无法执行 swarm_wait`
+      );
+    }
+    const normalizedArgs = { ...(args || {}) };
+    if (normalizedArgs.since === undefined || normalizedArgs.since === null) {
+      const coordRow = store?.getMember?.('coordinator');
+      normalizedArgs.since = Math.max(coordRow?.lastReadSeq || 0, coordRow?.waitSince || 0);
+    }
+    return this.executeSwarmWaitTool(normalizedArgs, {
+      agent: coordAgent,
+      session: coordAgent.session,
+      isAcpCoordinatorBridge: true,
+      securitySnapshot: grant?.securitySnapshot || null,
+    });
+  }
+
+  /** 消费当前 ACP 主会话轮次尾部的 `/swarm <任务>` 待注入标记。 */
+  _consumeAcpCommandInjection(sessionId, messages) {
+    if (!sessionId || !Array.isArray(messages) || this.pendingCommandInjections.size === 0) {
+      return null;
+    }
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i];
+      if (!msg || typeof msg !== 'object') continue;
+      if (msg.role === 'assistant' || msg.role === 'tool') break;
+      if (typeof msg.id !== 'string' || !msg.id) continue;
+      const hit = this.pendingCommandInjections.get(msg.id);
+      if (hit && (!hit.sessionId || hit.sessionId === sessionId)) {
+        this.pendingCommandInjections.delete(msg.id);
+        return hit;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 为运行在 ACP 通道的主会话（协调员）按轮次挂载常驻免 `/swarm` 协调员 MCP 桥与权限白名单。
+   * 挂接于 `agyAcp.registerChatTurnProvider('dsh-agy-swarm-coordinator', ...)`，
+   * 仅通过标准 ACP `mcpServers` + 单次 `autoApproveToolNames` + 精确 `acceptMessage` 协作，
+   * 不修改/不转发任何 DSH 系统提示词或原生工具目录。
+   */
+  async prepareAcpCoordinatorTurn(turnContext = {}) {
+    if (this.disposed) return null;
+    const sessionId =
+      typeof turnContext?.sessionId === 'string' ? turnContext.sessionId.trim() : '';
+    if (!sessionId) return null;
+
+    // 双重并发防呆：同会话已有在途 ACP 轮次时绝不签发新 Grant，防止覆盖/吊销在途轮次 Token 与 authFile。
+    const agySvc = this._getAgyService();
+    if (agySvc?.hasActiveChatTurn?.(sessionId)) {
+      return null;
+    }
+
+    // 严格排除非协调员的 Swarm Worker，避免任何子成员获得协调员管理权。
+    const resolved = this.stores.resolveSession(sessionId);
+    if (resolved && resolved.memberName !== 'coordinator') {
+      return null;
+    }
+
+    // 若传入了非空 messages 但尾部无任何可投递的用户输入/合法 relay（例如纯 <system-reminder> 或未授权消息），
+    // 直接跳过：既不签发无效 Token，也不提前消费 pendingCommandInjections 或重置跨引擎态势同步标记。
+    if (
+      Array.isArray(turnContext?.messages) &&
+      turnContext.messages.length > 0 &&
+      !hasDeliverableAcpTurnInput(turnContext.messages, sessionId)
+    ) {
+      return null;
+    }
+
+    const bridge = this._ensureMcpBridge();
+    await bridge.ensureStarted();
+    const nodePath = await this._resolveNodeExecutable();
+    if (this.disposed || agySvc?.hasActiveChatTurn?.(sessionId)) return null;
+
+    const authFilePath = bridge.defaultAuthFilePath(sessionId, 'coordinator');
+    const serverName = makeSwarmCoordServerName({
+      coordinatorSessionId: sessionId,
+      nodePath,
+      authFilePath,
+    });
+
+    const agent = turnContext?.agent || this._resolveCoordinatorAgentForBridge(sessionId);
+    const livePlanMode = agent ? readCallerPlanMode(this.ctx, agent) : true;
+    const effectivePlanMode = turnContext?.planMode === true || livePlanMode;
+    let sandboxMode = 'read-only';
+    try {
+      if (agent) {
+        sandboxMode = readStrictSandboxMode(this.ctx, agent);
+      }
+    } catch {
+      sandboxMode = 'read-only';
+    }
+
+    const grant = bridge.issueTurnGrant({
+      coordinatorSessionId: sessionId,
+      memberName: 'coordinator',
+      memberSessionId: sessionId,
+      activationEpoch: 0,
+      role: 'coordinator',
+      securitySnapshot: {
+        planMode: effectivePlanMode,
+        sandboxMode,
+      },
+      authFilePath,
+    });
+
+    const slashMeta = this._consumeAcpCommandInjection(sessionId, turnContext?.messages);
+    const existingStore = resolved?.store || this.stores.getOrLoadStore(sessionId);
+    const hasActiveSwarm = Boolean(
+      existingStore && existingStore.hasSwarm() && !existingStore.state?.done
+    );
+    const hasMapped = Boolean(agySvc?.hasMappedAcpSession?.(sessionId));
+    const switchedFromNative = this._lastCoordinatorRouteEngine.get(sessionId) === 'dsh';
+    this._lastCoordinatorRouteEngine.set(sessionId, 'acp');
+
+    let promptPreamble = '';
+    if (slashMeta) {
+      promptPreamble = buildAgyCoordinatorPreamble({
+        sessionId,
+        panelUri: slashMeta.panelUri,
+        graphUri: slashMeta.graphUri,
+        bridgeServerName: serverName,
+        isSlashCommand: true,
+        hasActiveSwarm,
+      });
+    } else if (hasActiveSwarm && (!hasMapped || switchedFromNative)) {
+      const activeMembers = existingStore.state.members
+        .filter((m) => m.role !== 'coordinator' && !m.killed)
+        .map((m) => m.name);
+      promptPreamble = buildAgyCoordinatorPreamble({
+        sessionId,
+        bridgeServerName: serverName,
+        isSlashCommand: false,
+        hasActiveSwarm: true,
+        activeMembers,
+        head: existingStore.state.head || 0,
+      });
+    }
+
+    const mcpServers = [
+      {
+        name: serverName,
+        command: nodePath,
+        args: [
+          MCP_STDIO_ENTRY,
+          '--role',
+          'coordinator',
+          '--server-name',
+          serverName,
+          '--auth-file',
+          grant.authFilePath,
+        ],
+        env: [
+          { name: 'DSH_SWARM_BRIDGE_AUTH_FILE', value: grant.authFilePath },
+          { name: 'DSH_SWARM_BRIDGE_ROLE', value: 'coordinator' },
+          { name: 'DSH_SWARM_BRIDGE_SERVER_NAME', value: serverName },
+        ],
+      },
+    ];
+
+    return {
+      mcpServers,
+      autoApproveToolNames: createSwarmCoordToolMatcher(serverName),
+      acceptMessage: (msg) => isCoordinatorRelayMessageForSession(msg, sessionId),
+      ...(promptPreamble ? { promptPreamble } : {}),
+      dispose: () => {
+        try {
+          grant.revoke();
+        } catch {
+          // ignore
+        }
+      },
+    };
+  }
+
+  /** 桥 read_board：身份固定取服务端 grant.memberName；协调员身份同步校验主会话在线。 */
+  _bridgeReadBoard({ store, member, grant, callerName, args }) {
+    if (grant?.role === 'coordinator') {
+      const coordAgent = this._resolveCoordinatorAgentForBridge(grant.coordinatorSessionId);
+      if (!coordAgent) {
+        throw new Error(
+          `主会话协调员 (${String(grant.coordinatorSessionId || '')}) 当前未加载，无法执行 read_board`
+        );
+      }
+    }
     const toInt = (value) => (Number.isSafeInteger(value) ? value : undefined);
     const result = store.readBoard(callerName, {
       since: toInt(args.since),
@@ -4166,18 +4689,41 @@ class SwarmHostController {
     return result;
   }
 
-  /** 桥 post_message：作者固定取服务端 grant.memberName，并按门铃唤醒收件人。 */
-  async _bridgePostMessage({ store, authorName, args }) {
+  /** 桥 post_message：作者固定取服务端 grant.memberName，并按门铃唤醒收件人；支持协调员 [done] 完整结项清理。 */
+  async _bridgePostMessage({ store, grant, authorName, args }) {
+    if (grant?.role === 'coordinator') {
+      const coordAgent = this._resolveCoordinatorAgentForBridge(grant.coordinatorSessionId);
+      if (!coordAgent) {
+        throw new Error(
+          `主会话协调员 (${String(grant.coordinatorSessionId || '')}) 当前未加载，无法执行 post_message`
+        );
+      }
+    }
     const text = typeof args.text === 'string' ? args.text : '';
     const channel = typeof args.channel === 'string' && args.channel ? args.channel : undefined;
     const outcome = store.postMessage(authorName, text, { channel });
-    const { woken, wakeErrors, pending } = await this._dispatchPostWakes(store, outcome);
+    if (outcome.markedDone) {
+      this._clearAllMonitorTasksForSwarm(store);
+      this._shutdownAgyMembersForDone(store);
+      this._maybeReleaseDoneStoreLock(store);
+      return {
+        status: 'posted',
+        seq: outcome.message.seq,
+        channel: outcome.message.channel,
+        marked_done: true,
+        done: true,
+        woken: [],
+        head: outcome.head,
+      };
+    }
+    const { woken, wakeErrors, pending, steered } = await this._dispatchPostWakes(store, outcome);
     return {
       status: 'posted',
       seq: outcome.message.seq,
       channel: outcome.message.channel,
       woken,
       ...(pending.length > 0 ? { pending_wakeup: pending } : {}),
+      ...(steered.length > 0 ? { step_notified: steered } : {}),
       ...(wakeErrors.length > 0 ? { wake_errors: wakeErrors } : {}),
       head: outcome.head,
     };
@@ -4230,13 +4776,18 @@ class SwarmHostController {
       }
       return configured;
     }
+    if (this._cachedNodePath) {
+      return this._cachedNodePath;
+    }
     let subprocess = null;
     try {
       subprocess = this.ctx?.get?.('subprocess') || this.ctx?.subprocess || null;
     } catch {
       subprocess = null;
     }
-    return resolveNodeExecutable({ subprocess });
+    const resolved = await resolveNodeExecutable({ subprocess });
+    this._cachedNodePath = resolved;
+    return resolved;
   }
 
   /** 拉起一个 agy-acp 外部成员（不创建 DSH 原生子会话）。 */
@@ -4894,6 +5445,7 @@ class SwarmHostController {
     targetIsAgy,
     requestIsAgy,
     args,
+    exec = null,
   }) {
     const requestedRaw = typeof args?.model === 'string' ? args.model.trim() : '';
     if (requestedRaw && describeModelRuleState(this.config, requestedRaw).blocked) {
@@ -4924,9 +5476,14 @@ class SwarmHostController {
     );
     let modePatch = {};
     if (args?.agy_mode !== undefined && args.agy_mode !== null && args.agy_mode !== '') {
+      const liveSandboxMode = readStrictSandboxMode(this.ctx, callerAgent);
+      const effectiveSandboxMode =
+        stricterSandboxMode(liveSandboxMode, exec?.securitySnapshot?.sandboxMode) || liveSandboxMode;
+      const effectivePlanMode =
+        readCallerPlanMode(this.ctx, callerAgent) || Boolean(exec?.securitySnapshot?.planMode);
       const policy = resolveAgyPolicy({
-        sandboxMode: readStrictSandboxMode(this.ctx, callerAgent),
-        planMode: readCallerPlanMode(this.ctx, callerAgent),
+        sandboxMode: effectiveSandboxMode,
+        planMode: effectivePlanMode,
         requestedMode: args.agy_mode,
       });
       modePatch = {
@@ -4965,7 +5522,10 @@ class SwarmHostController {
   }
 
   async executeReadBoardTool(args, exec) {
-    const { store, callerName } = this.resolveCaller(exec, false);
+    const { store, coordinatorSessionId, callerName } = this.resolveCaller(exec, false);
+    if (callerName === 'coordinator' && exec?.isAcpCoordinatorBridge !== true) {
+      this._lastCoordinatorRouteEngine.set(coordinatorSessionId, 'dsh');
+    }
     return store.readBoard(callerName, {
       since: args?.since,
       limit: args?.limit,
@@ -4976,7 +5536,10 @@ class SwarmHostController {
   }
 
   async executeSwarmWaitTool(args, exec) {
-    const { store, callerName } = this.resolveCaller(exec, false);
+    const { store, coordinatorSessionId, callerName } = this.resolveCaller(exec, false);
+    if (callerName === 'coordinator' && exec?.isAcpCoordinatorBridge !== true) {
+      this._lastCoordinatorRouteEngine.set(coordinatorSessionId, 'dsh');
+    }
     const outcome = store.prepareWait(callerName, {
       since: args?.since,
       mentionsOnly: args?.mentions_only,
@@ -4989,6 +5552,26 @@ class SwarmHostController {
         head: outcome.head,
         messages: outcome.messages,
         ...(outcome.stalled_members ? { stalled_members: outcome.stalled_members } : {}),
+      };
+    }
+
+    if (exec?.isAcpCoordinatorBridge === true) {
+      // ACP 主会话调用 swarm_wait 后本轮仍需输出收尾文本，若宿主 Agent 仍在运行则保持 working，
+      // 保留 prepareWait 落盘的 waitSince/waitFor/wakeMode，待真正转 idle 时由 handleMemberIdle 落回 waiting 或补发唤醒。
+      if (exec?.agent?.status === 'running') {
+        store.updateMemberRuntimeState(coordinatorSessionId, { state: 'working' });
+      }
+      this._wakeUnblockedWaiters(store);
+      return {
+        status: 'parked',
+        waiting: true,
+        parked_for_acp: true,
+        since: outcome.since,
+        wake_mode: outcome.wakeMode,
+        wait_for: outcome.waitFor || [],
+        head: outcome.head,
+        next_step:
+          '等待屏障已登记。请勿再调用任何工具，直接向用户简短说明当前进度并结束本轮回复，队友完成并 @coordinator 后宿主会自动唤醒你。',
       };
     }
 
@@ -5656,6 +6239,11 @@ function registerHostEventListeners(ctx, controller) {
 
   ctx.on('workspace/session-stop', ({ sessionId } = {}) => {
     if (!sessionId) return;
+    try {
+      controller.mcpBridge?.revokeMemberGrants(sessionId, 'coordinator');
+    } catch {
+      // ignore
+    }
     const store = controller.stores.getOrLoadStore(sessionId);
     if (!store) return;
     controller._clearAllMonitorTasksForSwarm(store);
@@ -5827,11 +6415,8 @@ function apply(ctx, config = {}) {
         const rawInput = String(invocation.rawInput || '').trim();
         const lower = rawInput.toLowerCase();
         const route = readAgentModelRoute(agent);
-        if (isAgyModelRoute(route) && lower !== 'status') {
-          return {
-            kind: 'error',
-            text: '当前会话使用 ACP 通道，不能作为 Swarm 协调员，请切回原生 DSH 模型后执行 `/swarm`（ACP 可在集群内作为队友调用）。',
-          };
+        if (!isAgyModelRoute(route)) {
+          controller._lastCoordinatorRouteEngine.set(sessionId, 'dsh');
         }
         const store = controller.stores.getOrCreateStore(sessionId);
         store.ensureCoordinator({
@@ -5958,6 +6543,20 @@ function apply(ctx, config = {}) {
     }
   });
 
+  injectService(ctx, 'agyAcp', (actx) => {
+    const agySvc = actx?.get?.('agyAcp') || actx?.agyAcp;
+    if (!agySvc || typeof agySvc.registerChatTurnProvider !== 'function') return;
+    const register = () =>
+      agySvc.registerChatTurnProvider('dsh-agy-swarm-coordinator', (turnContext) =>
+        controller.prepareAcpCoordinatorTurn(turnContext)
+      );
+    if (typeof actx.effect === 'function') {
+      actx.effect(register, 'dsh-swarm: acp coordinator chat turn provider');
+    } else {
+      register();
+    }
+  });
+
   const remoteService = mountSwarmRemoteService(ctx, controller);
   registerHostEventListeners(ctx, controller);
 
@@ -5979,6 +6578,8 @@ module.exports = {
   captureDelegatedPolicyOverrides,
   setDshScopeForTests,
   SWARM_MCP_SERVER_NAME,
+  SWARM_COORD_MCP_SERVER_NAME,
+  SWARM_COORD_TOOL_NAMES,
   SWARM_BRIDGE_AUTO_APPROVE_TOOLS,
   AGY_BACKEND,
   AGY_MODES,
@@ -6003,7 +6604,10 @@ module.exports = {
   extractAgyTurnUsage,
   mergeAgyUsage,
   makeSwarmBridgeServerName,
+  makeSwarmCoordServerName,
   createSwarmBridgeToolMatcher,
+  createSwarmCoordToolMatcher,
+  isCoordinatorRelayMessageForSession,
   isSwarmBridgeToolName,
   isAgyModelSpec,
   isAgyModelRoute,

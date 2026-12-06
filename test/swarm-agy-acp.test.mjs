@@ -610,9 +610,15 @@ test('4. SwarmMcpBridgeServer：五重校验、SHA-256/timingSafeEqual、身份�
     const badTool = await httpPostJson({
       url: bridge.url,
       token: grant.token,
-      body: { tool: 'swarm_wait', arguments: {} },
+      body: { tool: 'delete_board', arguments: {} },
     });
     assert.equal(badTool.status, 400);
+    const forbiddenCoordTool = await httpPostJson({
+      url: bridge.url,
+      token: grant.token,
+      body: { tool: 'swarm_wait', arguments: {} },
+    });
+    assert.equal(forbiddenCoordTool.status, 403);
 
     // 校验 1：错误 Token / 无 Token -> 401
     const noAuth = await httpPostJson({ url: bridge.url, token: null, body: { tool: 'read_board', arguments: {} } });
@@ -1513,7 +1519,7 @@ test('10. Plan 严格 fail-closed、精确桥工具名、cacheWriteTokens 计入
   assert.equal(merged.cacheWrite, 500);
   assert.equal(merged.totalInput, 3500);
 
-  // (D) /swarm 命令在 agy-acp 主聊天会话上必须直接报错且不入队
+  // (D) /swarm 命令现已允许 agy-acp 主聊天会话直接作为 Swarm 协调员并入队任务
   const registeredCommands = [];
   const followups = [];
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-swarm-cmd-guard-'));
@@ -1542,9 +1548,9 @@ test('10. Plan 严格 fail-closed、精确桥工具名、cacheWriteTokens 计入
         },
       };
       const res = cmd.handler({ agent: agyCoordAgent, rawInput: '帮我拉集群写代码', attachments: [] });
-      assert.equal(res.kind, 'error');
-      assert.match(res.text, /不能作为 Swarm 协调员/);
-      assert.equal(followups.length, 0, '严禁向 AGY 主会话入队 /swarm 任务');
+      assert.equal(res.kind, 'success');
+      assert.equal(followups.length, 1, 'ACP 主会话执行 /swarm 必须正常入队用户任务');
+      assert.equal(controller.pendingCommandInjections.has(followups[0].id), true);
     } finally {
       await controller.dispose();
     }
@@ -2637,5 +2643,867 @@ test('16. 显式 [noop] 静默休眠与 [自动归档] 乒乓断环回归', asyn
     );
   } finally {
     await hLoop.cleanup();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 17. ACP 主会话协调员：免 /swarm 常驻拉群、/swarm 前言、Stdio 4 工具    */
+/* ------------------------------------------------------------------ */
+
+test('17. ACP 主会话协调员：免 /swarm 直接混派原生+ACP Worker、/swarm 前言注入、Stdio 协调员 4 工具与校验边界', async () => {
+  // (A) 助手纯函数验证：makeSwarmCoordServerName / createSwarmCoordToolMatcher / isCoordinatorRelayMessageForSession
+  const coordSrv1 = swarm.makeSwarmCoordServerName({
+    coordinatorSessionId: 'coord-acp-1',
+    nodePath: process.execPath,
+    authFilePath: '/tmp/coord-acp-1/tokens/coordinator.json',
+  });
+  const coordSrv2 = swarm.makeSwarmCoordServerName({
+    coordinatorSessionId: 'coord-acp-1',
+    nodePath: process.execPath,
+    authFilePath: '/tmp/coord-acp-1/tokens/coordinator.json',
+  });
+  const coordSrvOther = swarm.makeSwarmCoordServerName({
+    coordinatorSessionId: 'coord-acp-2',
+    nodePath: process.execPath,
+    authFilePath: '/tmp/coord-acp-2/tokens/coordinator.json',
+  });
+  assert.match(coordSrv1, /^dsh_swarm_coord_[0-9a-f]{8}$/);
+  assert.equal(coordSrv1, coordSrv2, '同配置必须稳定派生同一协调员服务名以复用 ACP 会话');
+  assert.notEqual(coordSrv1, coordSrvOther);
+
+  const coordMatcher = swarm.createSwarmCoordToolMatcher(coordSrv1);
+  for (const tool of ['swarm', 'read_board', 'post_message', 'swarm_wait']) {
+    assert.equal(coordMatcher(`mcp_${coordSrv1}_${tool}`), true);
+    assert.equal(
+      coordMatcher('call_mcp_tool', { args: { ServerName: coordSrv1, ToolName: tool } }),
+      true
+    );
+  }
+  assert.equal(coordMatcher(`mcp_${coordSrvOther}_swarm`), false);
+  assert.equal(coordMatcher('mcp_dsh_swarm_coord_swarm'), false);
+  assert.equal(coordMatcher('mcp_dsh_swarm_bridge_12345678_post_message'), false);
+  assert.equal(
+    coordMatcher('call_mcp_tool', { args: { ServerName: coordSrv1, ToolName: 'evil_tool' } }),
+    false
+  );
+  assert.equal(swarm.createSwarmCoordToolMatcher('invalid server!')('mcp_dsh_swarm_coord_swarm'), false);
+
+  assert.equal(
+    swarm.isCoordinatorRelayMessageForSession(
+      {
+        role: 'user',
+        content: [{ type: 'text', text: '[swarm] 留言板新消息通知' }],
+        source: { kind: 'agent-message', form: 'relay', senderSessionId: 'coord-acp-1' },
+      },
+      'coord-acp-1'
+    ),
+    true
+  );
+  for (const badMsg of [
+    {
+      role: 'user',
+      content: [{ type: 'text', text: '[swarm] wrong sender' }],
+      source: { kind: 'agent-message', form: 'relay', senderSessionId: 'coord-acp-2' },
+    },
+    {
+      role: 'user',
+      content: [{ type: 'text', text: '[swarm] wrong form' }],
+      source: { kind: 'agent-message', form: 'direct', senderSessionId: 'coord-acp-1' },
+    },
+    {
+      role: 'user',
+      content: [{ type: 'text', text: 'missing prefix' }],
+      source: { kind: 'agent-message', form: 'relay', senderSessionId: 'coord-acp-1' },
+    },
+    {
+      role: 'assistant',
+      content: [{ type: 'text', text: '[swarm] wrong role' }],
+      source: { kind: 'agent-message', form: 'relay', senderSessionId: 'coord-acp-1' },
+    },
+  ]) {
+    assert.equal(swarm.isCoordinatorRelayMessageForSession(badMsg, 'coord-acp-1'), false);
+  }
+
+  // (B) 完整 apply() 挂载 chatTurnProvider + 普通对话免 /swarm 拉起混合集群（原生 + ACP Worker）
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-swarm-acp-coord-'));
+  const providers = new Map();
+  const mappedAcpSessions = new Set();
+  const listeners = new Map();
+  const registeredCommands = new Map();
+  const createdNative = [];
+  const nativeAppendedByChild = new Map();
+  const followups = [];
+  const injects = [];
+
+  const agyAcp = new ContractAgyAcpStub({
+    turnHandler: async (opts) => ({
+      ok: true,
+      status: 'completed',
+      acpSessionId: opts.acpSessionId || 'acp-worker-sess-1',
+      text: '[noop]',
+      thinking: '',
+      stopReason: 'end_turn',
+      deniedActions: [],
+      toolCount: 0,
+      turnUsageSummary: null,
+    }),
+  });
+  agyAcp.registerChatTurnProvider = (id, fn) => {
+    providers.set(id, fn);
+    return () => {
+      if (providers.get(id) === fn) providers.delete(id);
+    };
+  };
+  agyAcp.hasMappedAcpSession = (sid) => mappedAcpSessions.has(sid);
+
+  let coordRoute = { provider: 'agy-acp', model: 'stub-alpha-high' };
+  const coordAgent = {
+    id: 'coord-acp-main',
+    status: 'idle',
+    cwd: baseDir,
+    session: { id: 'coord-acp-main', header: { id: 'coord-acp-main', cwd: baseDir } },
+    model: { current: () => coordRoute },
+    followup(msg) {
+      followups.push(msg);
+    },
+    inject(msg) {
+      injects.push(msg);
+    },
+  };
+  const agentsMap = new Map([['coord-acp-main', coordAgent]]);
+  const state = { sandboxMode: 'workspace-write', planMode: false };
+  const disposers = [];
+
+  const ctx = {
+    agyAcp,
+    llm: {
+      async listProviders() {
+        return ['vendor'];
+      },
+      async listModels(provider) {
+        return provider === 'vendor' ? [{ id: 'model-a', name: 'Model A' }] : [];
+      },
+    },
+    agents: {
+      get: (id) => agentsMap.get(id) || null,
+      async create(opts) {
+        createdNative.push(opts);
+        const childId = opts.sessionId;
+        const events = [];
+        nativeAppendedByChild.set(childId, events);
+        const child = {
+          id: childId,
+          status: 'idle',
+          cwd: baseDir,
+          session: {
+            id: childId,
+            header: { id: childId, cwd: baseDir },
+            append(type, data) {
+              events.push({ type, data });
+            },
+            snapshotEvents() {
+              return [...events];
+            },
+          },
+          model: { current: () => ({ provider: 'vendor', model: 'model-a' }), async select() {} },
+          followup(msg) {
+            followups.push({ target: childId, msg });
+          },
+          cancel() {},
+        };
+        if (typeof opts.setup === 'function') {
+          await opts.setup({ get: (n) => ctx[n], on() {} }, child);
+        }
+        agentsMap.set(childId, child);
+        return { agent: child, dispose: async () => {} };
+      },
+    },
+    workingDirectory: { get: (s) => s?.header?.cwd || baseDir },
+    sandboxPolicy: { resolve: () => ({ mode: state.sandboxMode }) },
+    planMode: { get: () => ({ active: state.planMode }) },
+    commands: {
+      register(def) {
+        registeredCommands.set(def.name, def);
+        return () => registeredCommands.delete(def.name);
+      },
+    },
+    on(ev, fn) {
+      const list = listeners.get(ev) || [];
+      list.push(fn);
+      listeners.set(ev, list);
+      return () => {};
+    },
+    effect(fn) {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') disposers.push(cleanup);
+    },
+    get(name) {
+      return this[name];
+    },
+  };
+
+  const { controller } = swarm.apply(ctx, { baseDir });
+  try {
+    assert.equal(providers.has('dsh-agy-swarm-coordinator'), true, 'apply 必须注册协调员 chatTurnProvider');
+    const providerFn = providers.get('dsh-agy-swarm-coordinator');
+
+    // 空 sessionId 必须跳过
+    assert.equal(await providerFn({ sessionId: '' }), null);
+
+    // 普通对话（未敲 /swarm、无活跃集群）：挂载 MCP，但 promptPreamble 为空（零噪音）
+    const ext1 = await providerFn({
+      sessionId: 'coord-acp-main',
+      agent: coordAgent,
+      planMode: false,
+      messages: [{ role: 'user', content: [{ type: 'text', text: '普通聊天：请帮我开集群' }], source: { kind: 'user' } }],
+    });
+    assert.ok(ext1);
+    assert.equal(ext1.promptPreamble, undefined, '普通无集群对话不得注入多余 preamble');
+    assert.equal(ext1.mcpServers.length, 1);
+    const coordSrvName = ext1.mcpServers[0].name;
+    assert.match(coordSrvName, /^dsh_swarm_coord_[0-9a-f]{8}$/);
+    const authFile = ext1.mcpServers[0].env.find((e) => e.name === 'DSH_SWARM_BRIDGE_AUTH_FILE').value;
+    const auth = JSON.parse(fs.readFileSync(authFile, 'utf8'));
+
+    // 验证 mcp-stdio-entry.js --role coordinator 暴露 4 工具与协调员指令
+    const stdioIn = new PassThrough();
+    const stdioOut = new PassThrough();
+    const stdioMsgs = [];
+    let buf = '';
+    stdioOut.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) stdioMsgs.push(JSON.parse(line));
+      }
+    });
+    const stdioSess = mcpStdio.createMcpStdioSession({
+      readable: stdioIn,
+      writable: stdioOut,
+      authFile,
+      role: 'coordinator',
+      serverName: coordSrvName,
+    });
+    stdioIn.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+    stdioIn.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+    stdioIn.end();
+    await stdioSess.done;
+    assert.equal(stdioMsgs[0].result.serverInfo.name, coordSrvName);
+    assert.match(stdioMsgs[0].result.instructions, /DSH Swarm 协调员桥/);
+    assert.deepEqual(
+      stdioMsgs[1].result.tools.map((t) => t.name),
+      ['swarm', 'read_board', 'post_message', 'swarm_wait']
+    );
+
+    // 尚未建板时：直接调 MCP swarm({ action: 'add' }) 惰性建群并混合拉起原生 + ACP Worker
+    const addNative = await httpPostJson({
+      url: auth.url,
+      token: auth.token,
+      body: {
+        tool: 'swarm',
+        arguments: { action: 'add', name: 'native-dev', brief: 'implement core', model: 'vendor/model-a' },
+      },
+    });
+    assert.equal(addNative.status, 200);
+    assert.equal(addNative.json.ok, true);
+    assert.equal(addNative.json.result.added[0].name, 'native-dev');
+    assert.equal(createdNative.length, 1);
+
+    // Swarm Worker 会话必须被 chatTurnProvider 排除
+    const nativeWorkerSid = addNative.json.result.added[0].sessionId;
+    assert.equal(await providerFn({ sessionId: nativeWorkerSid }), null, '非协调员 Worker 不得挂载协调员 MCP');
+
+    const addAcp = await httpPostJson({
+      url: auth.url,
+      token: auth.token,
+      body: {
+        tool: 'swarm',
+        arguments: {
+          action: 'add',
+          name: 'acp-rev',
+          brief: 'review core',
+          model: 'agy-acp/stub-alpha-high',
+          agy_mode: 'plan',
+        },
+      },
+    });
+    assert.equal(addAcp.status, 200);
+    assert.equal(addAcp.json.ok, true);
+    assert.equal(addAcp.json.result.added[0].backend, 'agy-acp');
+    await waitFor(() => agyAcp.turnCalls.length >= 1);
+
+    // ACP 协调员传 fork: true 或 fork: 'coordinator' 必须明确报错拒绝（无论派生原生还是 ACP）
+    for (const forkVal of [true, 'coordinator']) {
+      const forkDenied = await httpPostJson({
+        url: auth.url,
+        token: auth.token,
+        body: {
+          tool: 'swarm',
+          arguments: { action: 'add', name: 'forked-w', brief: 'x', model: 'vendor/model-a', fork: forkVal },
+        },
+      });
+      assert.equal(forkDenied.status, 400);
+      assert.match(forkDenied.json.error, /不支持 fork/);
+    }
+
+    // 轮次结束 dispose() 必须吊销 Token 并删除 auth 文件
+    ext1.dispose();
+    assert.equal(fs.existsSync(authFile), false);
+    const afterDisposeRpc = await httpPostJson({
+      url: auth.url,
+      token: auth.token,
+      body: { tool: 'read_board', arguments: { status: true } },
+    });
+    assert.equal(afterDisposeRpc.status, 401);
+
+    // (C) /swarm <任务> 在 ACP 主会话上不拦截、agent/pre-step 不提前吞掉、prepareAcpCoordinatorTurn 注入协调员前言
+    const cmd = registeredCommands.get('swarm');
+    const cmdRes = cmd.handler({ agent: coordAgent, rawInput: '并行改造模块 A 和 B', attachments: [] });
+    assert.equal(cmdRes.kind, 'success');
+    const queuedUserMsg = followups.find((m) => m?.source?.kind === 'user');
+    assert.ok(queuedUserMsg);
+    // 模拟宿主 agent/pre-step 先运行：对 agy-acp 路由必须跳过，保留 pendingCommandInjections
+    const preStepResult = controller.consumeCommandSkillInjectionForStep(coordAgent, [queuedUserMsg], [queuedUserMsg]);
+    assert.equal(preStepResult, null, 'ACP 路由下 agent/pre-step 不得抢先消费 /swarm 注入');
+    assert.equal(controller.pendingCommandInjections.has(queuedUserMsg.id), true);
+
+    mappedAcpSessions.add('coord-acp-main');
+    const extSlash = await providerFn({
+      sessionId: 'coord-acp-main',
+      agent: coordAgent,
+      planMode: false,
+      messages: [queuedUserMsg],
+    });
+    assert.ok(extSlash.promptPreamble.includes('<swarm_acp_coordinator>'));
+    assert.ok(extSlash.promptPreamble.includes(coordSrvName));
+    assert.equal(controller.pendingCommandInjections.has(queuedUserMsg.id), false, '消费后必须清除待注入标记');
+    extSlash.dispose();
+  } finally {
+    for (const fn of disposers.reverse()) await fn();
+    await controller.dispose();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 18. swarm_wait / add(wait:true) parked、防丢门铃、Worker 403 与 [done] */
+/* ------------------------------------------------------------------ */
+
+test('18. ACP 协调员 swarm_wait / add(wait:true) 返回 parked_for_acp、忙碌防丢门铃、Worker 403、未加载拦截与 [done] 结项清理', async () => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-swarm-acp-wait-'));
+  let releaseAcpWorker = null;
+  const agyAcp = new ContractAgyAcpStub({
+    turnHandler: async (opts) => {
+      await new Promise((resolve) => {
+        releaseAcpWorker = resolve;
+        opts.signal?.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return {
+        ok: false,
+        status: 'cancelled',
+        acpSessionId: 'acp-long-1',
+        text: '',
+        thinking: '',
+        stopReason: 'cancelled',
+        deniedActions: [],
+        toolCount: 0,
+        turnUsageSummary: null,
+      };
+    },
+  });
+
+  const followups = [];
+  const injects = [];
+  let coordLoaded = true;
+  const coordAgent = {
+    id: 'coord-wait-1',
+    status: 'running',
+    cwd: baseDir,
+    session: { id: 'coord-wait-1', header: { id: 'coord-wait-1', cwd: baseDir } },
+    model: { current: () => ({ provider: 'agy-acp', model: 'stub-alpha-high' }) },
+    followup(msg) {
+      followups.push(msg);
+    },
+    inject(msg) {
+      injects.push(msg);
+    },
+  };
+  const agentsMap = new Map([['coord-wait-1', coordAgent]]);
+  const listeners = new Map();
+  const ctx = {
+    agyAcp,
+    llm: {
+      async listProviders() {
+        return ['vendor'];
+      },
+      async listModels() {
+        return [{ id: 'model-a', name: 'Model A' }];
+      },
+    },
+    agents: {
+      get: (id) => {
+        if (id === 'coord-wait-1' && !coordLoaded) return null;
+        return agentsMap.get(id) || null;
+      },
+      async create(opts) {
+        const childId = opts.sessionId;
+        const child = {
+          id: childId,
+          status: 'idle',
+          cwd: baseDir,
+          session: {
+            id: childId,
+            header: { id: childId, cwd: baseDir },
+            append() {},
+            snapshotEvents: () => [],
+          },
+          model: { current: () => ({ provider: 'vendor', model: 'model-a' }), async select() {} },
+          followup() {},
+          cancel() {},
+        };
+        agentsMap.set(childId, child);
+        return { agent: child, dispose: async () => {} };
+      },
+    },
+    workingDirectory: { get: (s) => s?.header?.cwd || baseDir },
+    sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) },
+    planMode: { get: () => ({ active: false }) },
+    on(ev, fn) {
+      const list = listeners.get(ev) || [];
+      list.push(fn);
+      listeners.set(ev, list);
+      return () => {};
+    },
+    get(name) {
+      return this[name];
+    },
+  };
+
+  const { controller } = swarm.apply(ctx, { baseDir });
+  try {
+    const ext = await controller.prepareAcpCoordinatorTurn({
+      sessionId: 'coord-wait-1',
+      agent: coordAgent,
+      planMode: false,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'run team' }], source: { kind: 'user' } }],
+    });
+    const authFile = ext.mcpServers[0].env.find((e) => e.name === 'DSH_SWARM_BRIDGE_AUTH_FILE').value;
+    const auth = JSON.parse(fs.readFileSync(authFile, 'utf8'));
+
+    // 1. add({ wait: true }) 在 ACP 桥下返回 parked_for_acp: true，不抛缺少 exec.concludeTurn；
+    // 且因 coordAgent.status === 'running'，协调员在看板保持 working（不提前切 waiting 击穿忙碌保护）
+    const addWaitRes = await httpPostJson({
+      url: auth.url,
+      token: auth.token,
+      body: {
+        tool: 'swarm',
+        arguments: {
+          action: 'add',
+          name: 'w-native',
+          brief: 'do slice',
+          model: 'vendor/model-a',
+          wait: true,
+          wait_for: ['w-native'],
+        },
+      },
+    });
+    assert.equal(addWaitRes.status, 200);
+    assert.equal(addWaitRes.json.result.status, 'parked');
+    assert.equal(addWaitRes.json.result.waiting, true);
+    assert.equal(addWaitRes.json.result.parked_for_acp, true);
+    assert.deepEqual(addWaitRes.json.result.wait_for, ['w-native']);
+    assert.ok(typeof addWaitRes.json.result.next_step === 'string' && addWaitRes.json.result.next_step.length > 0);
+    const store = controller.stores.getOrLoadStore('coord-wait-1');
+    assert.equal(
+      store.getMember('coordinator').state,
+      'working',
+      'ACP 协调员本轮仍在 running 时，add(wait:true) 必须保持 working 避免提前唤醒竞态'
+    );
+
+    // 2. 单独调用 swarm_wait（且省略 since）同样返回 parked_for_acp: true 且保持 working
+    const waitRes = await httpPostJson({
+      url: auth.url,
+      token: auth.token,
+      body: { tool: 'swarm_wait', arguments: { mentions_only: true } },
+    });
+    assert.equal(waitRes.status, 200);
+    assert.equal(waitRes.json.result.status, 'parked');
+    assert.equal(waitRes.json.result.parked_for_acp, true);
+    assert.equal(waitRes.json.result.waiting, true);
+    assert.equal(
+      store.getMember('coordinator').state,
+      'working',
+      'ACP 协调员本轮仍在 running 时，swarm_wait 必须保持 working 直至转 idle'
+    );
+
+    // 3. 忙碌窗口门铃防丢失（无任何手工改状态补丁！）：Worker 在本轮收尾窗口内 @coordinator
+    // 必须落 pendingWakeup、不得走 live.inject、不得提前推进 lastReadSeq 或提前 followup
+    const nativeWorkerSid = addWaitRes.json.result.added[0].sessionId;
+    const workerAgent = agentsMap.get(nativeWorkerSid);
+    await controller.executePostMessageTool({ text: '@coordinator 汇报结果' }, { agent: workerAgent });
+
+    assert.equal(injects.length, 0, 'ACP 协调员忙碌窗口严禁调用无效 live.inject');
+    assert.equal(followups.length, 0, '协调员本轮尚未结束时不得提前 followup 消费门铃');
+    assert.equal(store.getMember('coordinator').pendingWakeup, true, '必须持久标记 pendingWakeup');
+
+    // 本轮结束变 idle -> handleMemberIdle 补发唤醒，且 relay 消息通过 isCoordinatorRelayMessageForSession
+    coordAgent.status = 'idle';
+    controller.handleMemberIdle('coord-wait-1');
+    await waitFor(() => followups.length >= 1);
+    const wakeMsg = followups[0];
+    assert.equal(
+      swarm.isCoordinatorRelayMessageForSession(wakeMsg, 'coord-wait-1'),
+      true,
+      '唤醒消息必须携带 senderSessionId=coordinatorSessionId 且满足 relay 白名单'
+    );
+    assert.match(wakeMsg.content[0].text, /parked/, 'ACP 协调员唤醒文案应包含 parked 休眠提示');
+
+    // 4. Worker Token 调 swarm / swarm_wait 必须返回 403
+    await httpPostJson({
+      url: auth.url,
+      token: auth.token,
+      body: {
+        tool: 'swarm',
+        arguments: { action: 'add', name: 'w-acp', brief: 'long job', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      },
+    });
+    await waitFor(() => agyAcp.turnCalls.length >= 1);
+    const workerAuthFile = agyAcp.turnCalls[0].mcpServers[0].env.find(
+      (e) => e.name === 'DSH_SWARM_BRIDGE_AUTH_FILE'
+    ).value;
+    const workerAuth = JSON.parse(fs.readFileSync(workerAuthFile, 'utf8'));
+    for (const forbiddenTool of ['swarm', 'swarm_wait']) {
+      const r = await httpPostJson({
+        url: workerAuth.url,
+        token: workerAuth.token,
+        body: { tool: forbiddenTool, arguments: { action: 'status' } },
+      });
+      assert.equal(r.status, 403, `Worker Token 调 ${forbiddenTool} 必须返回 403`);
+    }
+
+    // 5. coordAgent 未加载时，桥调用 swarm / read_board / post_message 均必须报错而非静默放行
+    coordLoaded = false;
+    for (const [tool, toolArgs] of [
+      ['swarm', { action: 'status' }],
+      ['read_board', { status: true }],
+      ['post_message', { text: 'unloaded post' }],
+    ]) {
+      const unloadedRes = await httpPostJson({
+        url: auth.url,
+        token: auth.token,
+        body: { tool, arguments: toolArgs },
+      });
+      assert.equal(unloadedRes.status, 400, `coordAgent 未加载时 ${tool} 必须报错`);
+      assert.match(unloadedRes.json.error, /未加载/);
+    }
+    coordLoaded = true;
+
+    // 6. 先通过桥 kill w-native，再由协调员发 [done]：完整结项清理（停 monitor / stopWorker / 释放锁 / 返回 done: true）
+    const killNativeRes = await httpPostJson({
+      url: auth.url,
+      token: auth.token,
+      body: { tool: 'swarm', arguments: { action: 'kill', name: 'w-native' } },
+    });
+    assert.equal(killNativeRes.status, 200);
+    assert.equal(killNativeRes.json.result.status, 'killed');
+
+    const doneRes = await httpPostJson({
+      url: auth.url,
+      token: auth.token,
+      body: { tool: 'post_message', arguments: { text: '[done] 全部结项' } },
+    });
+    assert.equal(doneRes.status, 200);
+    assert.equal(doneRes.json.result.done, true);
+    assert.equal(doneRes.json.result.marked_done, true);
+    assert.equal(store.state.done, true);
+    assert.ok(agyAcp.stopCalls.length >= 1, '[done] 必须通知 agyAcp.stopWorker 停止活跃 ACP 队友');
+    assert.equal(store.lockHeld, false, '[done] 无活跃成员后必须释放写锁');
+
+    // [done] 后再发帖必须返回 409
+    const latePost = await httpPostJson({
+      url: auth.url,
+      token: auth.token,
+      body: { tool: 'post_message', arguments: { text: 'late after done' } },
+    });
+    assert.equal(latePost.status, 409);
+
+    // 7. workspace/session-stop 必须吊销协调员 grant（即使尚未建板）
+    const ext2 = await controller.prepareAcpCoordinatorTurn({
+      sessionId: 'coord-no-store-stop',
+      agent: { id: 'coord-no-store-stop', session: { id: 'coord-no-store-stop' } },
+      planMode: false,
+      messages: [],
+    });
+    const authFile2 = ext2.mcpServers[0].env.find((e) => e.name === 'DSH_SWARM_BRIDGE_AUTH_FILE').value;
+    assert.equal(fs.existsSync(authFile2), true);
+    for (const fn of listeners.get('workspace/session-stop') || []) {
+      fn({ sessionId: 'coord-no-store-stop' });
+    }
+    assert.equal(fs.existsSync(authFile2), false, 'workspace/session-stop 必须立即吊销协调员 grant');
+    ext.dispose();
+  } finally {
+    releaseAcpWorker?.();
+    await controller.dispose();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 19. /plan 与 read-only 防借刀提权 + 原生↔ACP 主模型热切换续接          */
+/* ------------------------------------------------------------------ */
+
+test('19. /plan 与 read-only 防借刀派生写权限原生/ACP Worker，以及原生↔ACP 主模型热切换续接同一留言板', async () => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-swarm-acp-sec-'));
+  const mappedAcpSessions = new Set();
+  const agyAcp = new ContractAgyAcpStub({
+    turnHandler: async (opts) => ({
+      ok: true,
+      status: 'completed',
+      acpSessionId: opts.acpSessionId || 'acp-sec-w',
+      text: '[noop]',
+      thinking: '',
+      stopReason: 'end_turn',
+      deniedActions: [],
+      toolCount: 0,
+      turnUsageSummary: null,
+    }),
+  });
+  agyAcp.hasMappedAcpSession = (sid) => mappedAcpSessions.has(sid);
+
+  const state = { sandboxMode: 'workspace-write', planMode: true };
+  let coordRoute = { provider: 'agy-acp', model: 'stub-alpha-high' };
+  const childEventsByName = new Map();
+  const coordAgent = {
+    id: 'coord-sec-1',
+    status: 'idle',
+    cwd: baseDir,
+    session: { id: 'coord-sec-1', header: { id: 'coord-sec-1', cwd: baseDir } },
+    model: { current: () => coordRoute },
+    followup() {},
+  };
+  const agentsMap = new Map([['coord-sec-1', coordAgent]]);
+  const ctx = {
+    agyAcp,
+    llm: {
+      async listProviders() {
+        return ['vendor'];
+      },
+      async listModels() {
+        return [{ id: 'model-a', name: 'Model A' }];
+      },
+    },
+    agents: {
+      get: (id) => agentsMap.get(id) || null,
+      async create(opts) {
+        const events = [];
+        const child = {
+          id: opts.sessionId,
+          status: 'idle',
+          cwd: baseDir,
+          session: {
+            id: opts.sessionId,
+            header: { id: opts.sessionId, cwd: baseDir },
+            append(type, data) {
+              events.push({ type, data });
+            },
+            snapshotEvents: () => [...events],
+          },
+          model: { current: () => ({ provider: 'vendor', model: 'model-a' }), async select() {} },
+          followup() {},
+          cancel() {},
+        };
+        if (typeof opts.setup === 'function') {
+          await opts.setup({ get: (n) => ctx[n], on() {} }, child);
+        }
+        const desc = events.find((e) => e.type === 'subagent/descriptor');
+        if (desc?.data?.label) childEventsByName.set(desc.data.label, events);
+        agentsMap.set(opts.sessionId, child);
+        return { agent: child, dispose: async () => {} };
+      },
+    },
+    workingDirectory: { get: (s) => s?.header?.cwd || baseDir },
+    sandboxPolicy: { resolve: () => ({ mode: state.sandboxMode }) },
+    planMode: { get: () => ({ active: state.planMode }) },
+    get(name) {
+      return this[name];
+    },
+  };
+
+  const controller = new swarm.SwarmHostController(ctx, { baseDir });
+  try {
+    // (A) /plan 开启时签发快照 { planMode: true, sandboxMode: 'workspace-write' }
+    const extPlan = await controller.prepareAcpCoordinatorTurn({
+      sessionId: 'coord-sec-1',
+      agent: coordAgent,
+      planMode: true,
+      messages: [],
+    });
+    const authFile = extPlan.mcpServers[0].env.find((e) => e.name === 'DSH_SWARM_BRIDGE_AUTH_FILE').value;
+    const auth = JSON.parse(fs.readFileSync(authFile, 'utf8'));
+
+    // 即使轮次中宿主 planMode 切回 false、sandboxMode 放宽到 danger-full-access，securitySnapshot 仍单调收紧！
+    state.planMode = false;
+    state.sandboxMode = 'danger-full-access';
+
+    // 1. 借刀派生原生 Worker -> 必须被单调锁死为 sandbox/mode = 'read-only'
+    const nativeInPlan = await httpPostJson({
+      url: auth.url,
+      token: auth.token,
+      body: {
+        tool: 'swarm',
+        arguments: { action: 'add', name: 'native-in-plan', brief: 'try edit', model: 'vendor/model-a' },
+      },
+    });
+    assert.equal(nativeInPlan.status, 200);
+    const nativeEvents = childEventsByName.get('native-in-plan') || [];
+    const sbEvent = nativeEvents.find((e) => e.type === 'sandbox/mode');
+    assert.ok(sbEvent, '原生 Worker 必须写入 sandbox/mode 安全事件');
+    assert.equal(sbEvent.data.mode, 'read-only', '/plan 下派生原生 Worker 必须锁死 read-only 杜绝借刀写盘');
+
+    // 2. 派生 ACP Worker：显式 accept-edits 被拒；未传则强制 plan
+    const acpEscalate = await httpPostJson({
+      url: auth.url,
+      token: auth.token,
+      body: {
+        tool: 'swarm',
+        arguments: {
+          action: 'add',
+          name: 'acp-escalate',
+          brief: 'try edit',
+          model: 'agy-acp/stub-alpha-high',
+          agy_mode: 'accept-edits',
+        },
+      },
+    });
+    assert.equal(acpEscalate.status, 400);
+    assert.match(acpEscalate.json.error, /Plan 模式.*越权/);
+
+    const acpSafe = await httpPostJson({
+      url: auth.url,
+      token: auth.token,
+      body: {
+        tool: 'swarm',
+        arguments: { action: 'add', name: 'acp-safe', brief: 'audit', model: 'agy-acp/stub-alpha-high' },
+      },
+    });
+    assert.equal(acpSafe.status, 200);
+    assert.equal(acpSafe.json.result.added[0].agy_mode, 'plan');
+    await waitFor(() => agyAcp.turnCalls.length >= 1);
+
+    // 3. 在同一 Plan 快照下调用 swarm{action:'model', agy_mode:'accept-edits'} 同样被拒
+    const store = controller.stores.getOrLoadStore('coord-sec-1');
+    await waitFor(() => store.getMember('acp-safe').state === 'waiting');
+    const switchEscalate = await httpPostJson({
+      url: auth.url,
+      token: auth.token,
+      body: {
+        tool: 'swarm',
+        arguments: {
+          action: 'model',
+          name: 'acp-safe',
+          model: 'agy-acp/stub-beta-low',
+          agy_mode: 'accept-edits',
+        },
+      },
+    });
+    assert.equal(switchEscalate.status, 400);
+    assert.match(switchEscalate.json.error, /Plan 模式.*越权/);
+    extPlan.dispose();
+
+    // (B) 原生 ↔ ACP 主模型热切换续接同一留言板
+    state.planMode = false;
+    state.sandboxMode = 'workspace-write';
+    // 先切到原生主模型并直接调原生工具（记录 _lastCoordinatorRouteEngine = 'dsh'）
+    coordRoute = { provider: 'vendor', model: 'model-a' };
+    const nativeStatus = await controller.executeSwarmTool({ action: 'status' }, { agent: coordAgent });
+    assert.equal(nativeStatus.coordinator_session_id, 'coord-sec-1');
+    assert.ok(nativeStatus.members.some((m) => m.name === 'native-in-plan'));
+
+    // 热切回 ACP 主模型（且尚未映射 ACP 会话）-> 必须注入 <swarm_acp_coordinator_sync> 态势同步前言
+    coordRoute = { provider: 'agy-acp', model: 'stub-alpha-high' };
+    const extSync1 = await controller.prepareAcpCoordinatorTurn({
+      sessionId: 'coord-sec-1',
+      agent: coordAgent,
+      planMode: false,
+      messages: [{ role: 'user', content: [{ type: 'text', text: '继续推进' }], source: { kind: 'user' } }],
+    });
+    assert.ok(extSync1.promptPreamble.includes('<swarm_acp_coordinator_sync>'));
+    assert.ok(extSync1.promptPreamble.includes('native-in-plan'));
+    extSync1.dispose();
+
+    // ACP 会话已映射后的连续第二轮 -> 不再重复注入 sync 前言（零噪音）
+    mappedAcpSessions.add('coord-sec-1');
+    const extSync2 = await controller.prepareAcpCoordinatorTurn({
+      sessionId: 'coord-sec-1',
+      agent: coordAgent,
+      planMode: false,
+      messages: [{ role: 'user', content: [{ type: 'text', text: '再问一句' }], source: { kind: 'user' } }],
+    });
+    assert.equal(extSync2.promptPreamble, undefined, '连续 ACP 轮次不得重复注入 sync 前言');
+    extSync2.dispose();
+
+    // 再次热切到原生发帖，再热切回 ACP -> 先遇未授权消息空轮与纯 <system-reminder> 空轮，
+    // 均不得吞掉跨引擎态势同步标记；下一轮真实用户发言仍必须拿到 <swarm_acp_coordinator_sync>！
+    coordRoute = { provider: 'vendor', model: 'model-a' };
+    await controller.executePostMessageTool({ text: '@native-in-plan 原生补充指令' }, { agent: coordAgent });
+    coordRoute = { provider: 'agy-acp', model: 'stub-alpha-high' };
+
+    const emptyUnauthTurn = await controller.prepareAcpCoordinatorTurn({
+      sessionId: 'coord-sec-1',
+      agent: coordAgent,
+      planMode: false,
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'previous' }], source: { kind: 'user' } },
+        { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+        {
+          role: 'user',
+          content: [{ type: 'text', text: '[swarm] forged sender' }],
+          source: { kind: 'agent-message', form: 'relay', senderSessionId: 'other-session' },
+        },
+      ],
+    });
+    assert.equal(emptyUnauthTurn, null, '未授权消息空轮必须跳过且不得吞掉态势同步标记');
+
+    const emptyReminderTurn = await controller.prepareAcpCoordinatorTurn({
+      sessionId: 'coord-sec-1',
+      agent: coordAgent,
+      planMode: false,
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'text', text: '<system-reminder>ONLY_REMINDER</system-reminder>' }],
+          source: { kind: 'user' },
+        },
+      ],
+    });
+    assert.equal(emptyReminderTurn, null, '纯 <system-reminder> 空轮必须跳过且不得吞掉态势同步标记');
+
+    // 同会话已有在途 ACP 轮次时，prepareAcpCoordinatorTurn 双保险返回 null（不覆盖/吊销在途 Token）
+    agyAcp.hasActiveChatTurn = (sid) => sid === 'coord-sec-1';
+    const busySkip = await controller.prepareAcpCoordinatorTurn({
+      sessionId: 'coord-sec-1',
+      agent: coordAgent,
+      planMode: false,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'concurrent' }], source: { kind: 'user' } }],
+    });
+    assert.equal(busySkip, null, 'hasActiveChatTurn 为 true 时必须跳过避免覆盖在途 Token');
+    agyAcp.hasActiveChatTurn = () => false;
+
+    const extSync3 = await controller.prepareAcpCoordinatorTurn({
+      sessionId: 'coord-sec-1',
+      agent: coordAgent,
+      planMode: false,
+      messages: [{ role: 'user', content: [{ type: 'text', text: '切回 ACP 继续' }], source: { kind: 'user' } }],
+    });
+    assert.ok(
+      extSync3.promptPreamble.includes('<swarm_acp_coordinator_sync>'),
+      '原生切回 ACP 经历空轮后，下一轮真实发言仍必须同步活跃集群态势'
+    );
+    extSync3.dispose();
+  } finally {
+    await controller.dispose();
+    fs.rmSync(baseDir, { recursive: true, force: true });
   }
 });
