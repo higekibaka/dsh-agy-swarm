@@ -31,6 +31,8 @@ const {
 const RESERVED_NAMES = new Set(['all', 'coordinator']);
 const MEMBER_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,47}$/;
 const CHANNEL_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
+const DEFAULT_AUTO_OFFLOAD_THRESHOLD = 12000;
+const DEFAULT_OFFLOAD_PREVIEW_CHARS = 1500;
 
 function formatTime(ms = Date.now()) {
   const d = new Date(ms);
@@ -105,6 +107,97 @@ function atomicWriteJsonSync(filePath, data, options = {}) {
   }
 }
 
+/**
+ * Atomically write UTF-8 text: temp file + rename with a bounded EPERM/EBUSY retry.
+ * Used for offloaded message attachments (`attachments/seq-<n>.md`) so readers
+ * never observe a partially written attachment.
+ */
+function atomicWriteTextSync(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const serialized = String(content ?? '');
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, serialized, 'utf8');
+  let lastError = null;
+  for (let attempt = 0; attempt < RENAME_RETRY_LIMIT; attempt += 1) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      lastError = null;
+      break;
+    } catch (err) {
+      lastError = err;
+      const code = err && err.code;
+      if (code !== 'EPERM' && code !== 'EBUSY') break;
+      sleepSync(RENAME_RETRY_BASE_MS * (attempt + 1));
+    }
+  }
+  if (lastError) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw lastError;
+  }
+}
+
+/**
+ * Slice a JS string up to `maxUnits` UTF-16 code units without splitting a
+ * surrogate pair (high surrogate 0xD800..0xDBFF left dangling at the boundary).
+ */
+function sliceUtf16Safe(text, maxUnits) {
+  const str = String(text ?? '');
+  if (!Number.isSafeInteger(maxUnits) || maxUnits <= 0) return '';
+  if (str.length <= maxUnits) return str;
+  let end = maxUnits;
+  const lastCode = str.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return str.slice(0, end);
+}
+
+/**
+ * Close any unclosed Markdown fenced code block (``` or ~~~) left open by
+ * prefix truncation so the appended offload pointer renders cleanly outside
+ * code blocks and never confuses downstream fence scanners.
+ */
+function closeUnclosedCodeFence(text) {
+  const str = String(text ?? '');
+  const lines = str.split(/\r?\n/);
+  let fenceChar = '';
+  let fenceLen = 0;
+  for (const line of lines) {
+    if (!fenceChar) {
+      const open = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open && (open[1][0] !== '`' || !open[2].includes('`'))) {
+        fenceChar = open[1][0];
+        fenceLen = open[1].length;
+      }
+    } else {
+      const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+    }
+  }
+  if (!fenceChar) return str;
+  const closing = fenceChar.repeat(fenceLen);
+  return `${str.replace(/\s+$/, '')}\n${closing}`;
+}
+
+function buildOffloadedPreview(fullBody, attachmentPath, previewChars = DEFAULT_OFFLOAD_PREVIEW_CHARS) {
+  const str = String(fullBody ?? '');
+  const maxPreview =
+    Number.isSafeInteger(previewChars) && previewChars > 0
+      ? previewChars
+      : DEFAULT_OFFLOAD_PREVIEW_CHARS;
+  const sliced = sliceUtf16Safe(str, maxPreview).trimEnd();
+  const closed = closeUnclosedCodeFence(sliced);
+  return `${closed}\n\n[AUTO-OFFLOADED: original=${str.length} chars -> ${attachmentPath}]`;
+}
+
 function readWriterLock(lockFile) {
   try {
     const parsed = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
@@ -155,6 +248,10 @@ function normalizeLoadedMessage(raw) {
   if (typeof raw.text !== 'string') return null;
   const channelRaw =
     typeof raw.channel === 'string' && raw.channel ? normalizeChannelName(raw.channel) : '';
+  const isOffloaded =
+    raw.offloaded === true &&
+    typeof raw.attachmentPath === 'string' &&
+    raw.attachmentPath.length > 0;
   return {
     seq: raw.seq,
     channel: channelRaw || 'main',
@@ -169,6 +266,13 @@ function normalizeLoadedMessage(raw) {
     broadcast: Boolean(raw.broadcast),
     ...(typeof raw.time === 'string' ? { time: raw.time } : {}),
     ...(Number.isSafeInteger(raw.timestampMs) ? { timestampMs: raw.timestampMs } : {}),
+    ...(isOffloaded
+      ? {
+          offloaded: true,
+          attachmentPath: raw.attachmentPath,
+          originalLength: nonNegInt(raw.originalLength, raw.text.length),
+        }
+      : {}),
   };
 }
 
@@ -298,85 +402,137 @@ function expandAddSpecs({ name, brief, n, tasks }) {
  * instructions never trigger false wakeups or spurious topology edges.
  */
 function stripCodeForDoorbells(text) {
+  return transformOutsideCodeSpans(text, (chunk) => chunk, { blankCode: true });
+}
+
+/**
+ * Transform text outside fenced code blocks and inline backtick code spans.
+ * When `blankCode` is true, fenced/inline code spans are replaced by whitespace
+ * (used by `stripCodeForDoorbells`); otherwise code spans are preserved verbatim.
+ */
+function transformOutsideCodeSpans(text, transformChunk, { blankCode = false } = {}) {
   const rawLines = String(text ?? '').split(/\r?\n/);
-  const unFencedLines = [];
+  const segments = [];
   let fenceChar = '';
   let fenceLen = 0;
-  for (const line of rawLines) {
+  let plainBuf = [];
+
+  const flushPlain = () => {
+    if (plainBuf.length === 0) return;
+    segments.push({ code: false, text: plainBuf.join('\n') });
+    plainBuf = [];
+  };
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const line = rawLines[idx];
     if (!fenceChar) {
       const open = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
       if (open && (open[1][0] !== '`' || !open[2].includes('`'))) {
+        flushPlain();
         fenceChar = open[1][0];
         fenceLen = open[1].length;
-        unFencedLines.push('');
+        segments.push({ code: true, text: blankCode ? '' : line });
         continue;
       }
-      unFencedLines.push(line);
+      plainBuf.push(line);
     } else {
       const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
       if (closeRe.test(line)) {
         fenceChar = '';
         fenceLen = 0;
       }
-      unFencedLines.push('');
+      segments.push({ code: true, text: blankCode ? '' : line });
     }
   }
+  flushPlain();
 
-  const src = unFencedLines.join('\n');
-  const runs = [];
-  for (let i = 0; i < src.length; ) {
-    if (src[i] === '`') {
-      let end = i + 1;
-      while (end < src.length && src[end] === '`') end += 1;
-      runs.push({ start: i, len: end - i });
-      i = end;
-    } else {
-      i += 1;
+  const transformInline = (src) => {
+    const runs = [];
+    for (let i = 0; i < src.length; ) {
+      if (src[i] === '`') {
+        let end = i + 1;
+        while (end < src.length && src[end] === '`') end += 1;
+        runs.push({ start: i, len: end - i });
+        i = end;
+      } else {
+        i += 1;
+      }
     }
-  }
-  if (runs.length === 0) return src;
+    if (runs.length === 0) return transformChunk(src);
 
-  // Pair exact-length backtick runs in O(N) using per-length queues.
-  const byLen = new Map();
-  for (let idx = 0; idx < runs.length; idx += 1) {
-    const len = runs[idx].len;
-    let list = byLen.get(len);
-    if (!list) {
-      list = [];
-      byLen.set(len, list);
+    const byLen = new Map();
+    for (let idx = 0; idx < runs.length; idx += 1) {
+      const len = runs[idx].len;
+      let list = byLen.get(len);
+      if (!list) {
+        list = [];
+        byLen.set(len, list);
+      }
+      list.push(idx);
     }
-    list.push(idx);
-  }
-  const ptrByLen = new Map();
-  const skipSpans = [];
-  let runIdx = 0;
-  while (runIdx < runs.length) {
-    const openRun = runs[runIdx];
-    const list = byLen.get(openRun.len);
-    let p = ptrByLen.get(openRun.len) || 0;
-    while (p < list.length && list[p] <= runIdx) p += 1;
-    ptrByLen.set(openRun.len, p);
-    if (p < list.length) {
-      const closeIdx = list[p];
-      const closeRun = runs[closeIdx];
-      skipSpans.push({ start: openRun.start, end: closeRun.start + closeRun.len });
-      ptrByLen.set(openRun.len, p + 1);
-      runIdx = closeIdx + 1;
-    } else {
-      runIdx += 1;
+    const ptrByLen = new Map();
+    const codeSpans = [];
+    let runIdx = 0;
+    while (runIdx < runs.length) {
+      const openRun = runs[runIdx];
+      const list = byLen.get(openRun.len);
+      let p = ptrByLen.get(openRun.len) || 0;
+      while (p < list.length && list[p] <= runIdx) p += 1;
+      ptrByLen.set(openRun.len, p);
+      if (p < list.length) {
+        const closeIdx = list[p];
+        const closeRun = runs[closeIdx];
+        codeSpans.push({ start: openRun.start, end: closeRun.start + closeRun.len });
+        ptrByLen.set(openRun.len, p + 1);
+        runIdx = closeIdx + 1;
+      } else {
+        runIdx += 1;
+      }
     }
-  }
-  if (skipSpans.length === 0) return src;
+    if (codeSpans.length === 0) return transformChunk(src);
 
-  const chunks = [];
-  let cursor = 0;
-  for (const span of skipSpans) {
-    if (span.start > cursor) chunks.push(src.slice(cursor, span.start));
-    chunks.push(' ');
-    cursor = span.end;
-  }
-  if (cursor < src.length) chunks.push(src.slice(cursor));
-  return chunks.join('');
+    const chunks = [];
+    let cursor = 0;
+    for (const span of codeSpans) {
+      if (span.start > cursor) chunks.push(transformChunk(src.slice(cursor, span.start)));
+      chunks.push(blankCode ? ' ' : src.slice(span.start, span.end));
+      cursor = span.end;
+    }
+    if (cursor < src.length) chunks.push(transformChunk(src.slice(cursor)));
+    return chunks.join('');
+  };
+
+  return segments.map((seg) => (seg.code ? seg.text : transformInline(seg.text))).join('\n');
+}
+
+/**
+ * Strip `@peer` / `@groupPrefix` / `@all` / `@#channel` doorbells outside code spans
+ * down to bare names (`peer`, `all`, `#channel`) so auto-archived text cannot leak
+ * persisted mentions or spuriously wake peer workers.
+ */
+function stripDoorbellsToBareNames(text, membersByName, _channelsByName, { keepCoordinator = false } = {}) {
+  const memberKeys = membersByName instanceof Map ? [...membersByName.keys()] : [];
+  return transformOutsideCodeSpans(String(text ?? ''), (chunk) => {
+    let out = chunk.replace(
+      /(?<![A-Za-z0-9_./-])@#([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])/g,
+      '#$1'
+    );
+    out = out.replace(
+      /(?<![A-Za-z0-9_./-])@([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_#-])/g,
+      (full, rawToken) => {
+        const token = rawToken.toLowerCase();
+        if (token === 'all') return rawToken;
+        if (token === 'coordinator') return keepCoordinator ? full : rawToken;
+        if (membersByName instanceof Map && membersByName.has(token)) return rawToken;
+        if (memberKeys.length > 0) {
+          const groupPattern = new RegExp(`^${escapeRegExp(token)}-\\d+$`);
+          if (memberKeys.some((name) => groupPattern.test(name))) return rawToken;
+        }
+        return full;
+      }
+    );
+    return out;
+  });
 }
 
 function parseMessageDoorbells(text, membersByName, channelsByName) {
@@ -433,6 +589,27 @@ function parseMessageDoorbells(text, membersByName, channelsByName) {
   };
 }
 
+const WORKER_LEADING_DONE_RE = /^((?:\s*@(?:#?[A-Za-z0-9][A-Za-z0-9_-]*))*\s*)\[done\]/i;
+
+/**
+ * Non-coordinator members must never use `[done]` (reserved exclusively for
+ * coordinator closeout). Rewrite leading `[done]` (including after leading
+ * `@recipient` doorbells / newlines) to `[READY]` before persistence.
+ */
+function normalizeWorkerDoneTag(authorName, text) {
+  const raw = String(text ?? '');
+  if (String(authorName || '').trim().toLowerCase() === 'coordinator') {
+    return { text: raw, rewritten: false };
+  }
+  if (!WORKER_LEADING_DONE_RE.test(raw)) {
+    return { text: raw, rewritten: false };
+  }
+  return {
+    text: raw.replace(WORKER_LEADING_DONE_RE, '$1[READY]'),
+    rewritten: true,
+  };
+}
+
 function isDonePost(agentName, channelName, text) {
   if (agentName !== 'coordinator') return false;
   if (channelName !== 'main') return false;
@@ -450,6 +627,16 @@ class BoardStore {
     this.stateFile = path.join(this.dir, 'state.json');
     this.boardFile = path.join(this.dir, 'board.jsonl');
     this.lockFile = path.join(this.dir, 'writer.lock');
+    this.offloadThreshold =
+      options.offloadThreshold === Infinity || options.offloadThreshold === false
+        ? Infinity
+        : Number.isSafeInteger(options.offloadThreshold) && options.offloadThreshold > 0
+          ? options.offloadThreshold
+          : DEFAULT_AUTO_OFFLOAD_THRESHOLD;
+    this.offloadPreviewChars =
+      Number.isSafeInteger(options.offloadPreviewChars) && options.offloadPreviewChars > 0
+        ? options.offloadPreviewChars
+        : DEFAULT_OFFLOAD_PREVIEW_CHARS;
     /**
      * Cross-process reclaim gate. Serializes the entire
      * "re-read -> prove dead -> unlink -> create" takeover sequence, which the
@@ -473,6 +660,7 @@ class BoardStore {
       title: '',
       head: 0,
       done: false,
+      errorStreak: 0,
       createdAt: Date.now(),
       updatedAt: Date.now(),
       coordinatorAddedTurn: 0,
@@ -753,6 +941,7 @@ class BoardStore {
       ...this.state,
       ...loaded,
       done: isDone,
+      errorStreak: nonNegInt(loaded.errorStreak, 0),
       coordinatorSessionId: this.coordinatorSessionId,
       channels:
         Array.isArray(loaded.channels) && loaded.channels.length > 0
@@ -768,6 +957,8 @@ class BoardStore {
                   ? 'waiting'
                   : 'stopped',
             activity: '',
+            errorStreak: m.killed || m.state === 'killed' ? 0 : nonNegInt(m.errorStreak, 0),
+            wakeErrorPending: m.killed || m.state === 'killed' ? false : Boolean(m.wakeErrorPending),
             waitFor:
               m.killed || isDone || !Array.isArray(m.waitFor)
                 ? []
@@ -778,6 +969,7 @@ class BoardStore {
           }))
         : [],
     };
+    this._clampGlobalErrorStreak();
   }
 
   /**
@@ -1013,6 +1205,8 @@ class BoardStore {
         waitFor: [],
         activity: '',
         lastError: '',
+        errorStreak: 0,
+        wakeErrorPending: false,
         lastReadSeq: this.state.head,
         lastPostSeq: 0,
         lastPostTime: '',
@@ -1175,6 +1369,58 @@ class BoardStore {
     return { title: this.state.title };
   }
 
+  suggestReplacementMemberName(baseName, extraTaken = null) {
+    const clean = String(baseName || '').trim().toLowerCase() || 'worker';
+    const match = /^(.*)-(\d+)$/.exec(clean);
+    const stem = match && match[1] ? match[1] : clean;
+    // A valid member name may contain 46 digits. Above 2^53, ++num can stall.
+    const next = match ? Number(match[2]) + 1 : 2;
+    const startNum = Number.isSafeInteger(next) && next <= Number.MAX_SAFE_INTEGER - 1000 ? next : 2;
+    const isTaken = (candidate) =>
+      Boolean(this.getMember(candidate)) ||
+      (extraTaken instanceof Set && extraTaken.has(candidate));
+    for (let num = startNum; num < startNum + 1000; num += 1) {
+      const suffix = `-${num}`;
+      const maxStemLen = Math.max(1, 48 - suffix.length);
+      const candidate = `${stem.slice(0, maxStemLen)}${suffix}`;
+      if (!isTaken(candidate)) return candidate;
+    }
+    return `${stem.slice(0, 38)}-${Date.now().toString(36).slice(-6)}`;
+  }
+
+  archiveKilledMember(name) {
+    this._ensureWriter();
+    const cleanName = validateMemberBaseName(name);
+    const existing = this.getMember(cleanName);
+    if (!existing) return null;
+    if (!existing.killed) {
+      throw new Error(
+        `成员 "${cleanName}" 当前仍处于活跃态（${existing.state}），仅已 kill 成员允许 replaceKilled 归档替换`
+      );
+    }
+    const ts = Date.now();
+    let archivedName = `${cleanName}@killed-${ts}`;
+    let seq = 2;
+    while (this.getMember(archivedName)) {
+      archivedName = `${cleanName}@killed-${ts}-${seq}`;
+      seq += 1;
+    }
+    existing.name = archivedName;
+    existing.archivedFromName = cleanName;
+    // Ownership belongs to the archived identity, not the reusable display name.
+    for (const member of this.state.members) {
+      if (member.addedBy === cleanName) member.addedBy = archivedName;
+    }
+    for (const ch of this.state.channels) {
+      if (ch.createdBy === cleanName) ch.createdBy = archivedName;
+      if (Array.isArray(ch.subscribers)) {
+        ch.subscribers = ch.subscribers.map((sub) => (sub === cleanName ? archivedName : sub));
+      }
+    }
+    this._persistState();
+    return { archivedName, member: existing };
+  }
+
   registerMember({
     name,
     sessionId,
@@ -1196,11 +1442,25 @@ class BoardStore {
     agyMode = '',
     agyFullAccess = false,
     agyAccessMode = '',
+    replaceKilled = false,
   }) {
     this._ensureWriter();
     const cleanName = validateMemberBaseName(name);
-    if (this.getMember(cleanName)) {
-      throw new Error(`集群花名册中已存在同名成员 "${cleanName}"（已 kill 的成员名称也不可复用）`);
+    const existing = this.getMember(cleanName);
+    if (existing) {
+      if (existing.killed && replaceKilled === true) {
+        this.archiveKilledMember(cleanName);
+      } else {
+        const suggested = this.suggestReplacementMemberName(cleanName);
+        if (existing.killed) {
+          throw new Error(
+            `集群花名册中已存在同名成员 "${cleanName}"（已 kill 的历史墓碑记录）。请改用建议名称 "${suggested}"，或在 swarm{action:"add"} 中传入 replaceKilled: true 归档旧记录后复用 "${cleanName}"。`
+          );
+        }
+        throw new Error(
+          `集群花名册中已存在同名活跃成员 "${cleanName}"（状态：${existing.state}），不可覆盖；请改用建议名称 "${suggested}"。`
+        );
+      }
     }
     if (!sessionId) {
       throw new Error('registerMember 需要有效的 sessionId');
@@ -1268,6 +1528,8 @@ class BoardStore {
       waitFor: [],
       activity: '',
       lastError: '',
+      errorStreak: 0,
+      wakeErrorPending: false,
       lastReadSeq: 0,
       lastPostSeq: 0,
       lastPostTime: '',
@@ -1303,6 +1565,9 @@ class BoardStore {
     target.killed = true;
     target.state = 'killed';
     target.activity = '';
+    target.errorStreak = 0;
+    target.wakeErrorPending = false;
+    this._clampGlobalErrorStreak();
     target.agyLive = null;
     target.agyContextReset = false;
     target.agyNotice = '';
@@ -1321,7 +1586,14 @@ class BoardStore {
     options = {}
   ) {
     this._ensureWriter();
-    const target = this.assertPermission(callerName, 'model', targetName);
+    let target;
+    if (options.allowWorking === true) {
+      target = this.getMember(targetName);
+      if (!target) throw new Error(`目标成员 "${targetName}" 不存在`);
+      if (target.killed) throw new Error(`成员 "${target.name}" 已被永久 kill，无法切换模型`);
+    } else {
+      target = this.assertPermission(callerName, 'model', targetName);
+    }
     const prevDisplay = target.modelDisplay;
     target.provider = provider || '';
     target.model = model || '';
@@ -1388,7 +1660,15 @@ class BoardStore {
       patch.pendingModelSync !== undefined
         ? Boolean(patch.pendingModelSync)
         : Boolean(precheck.pendingModelSync);
+    const shouldCountError =
+      patch.lastError !== undefined && nextError.length > 0 && patch.countError !== false;
+    const isClearingErrorPatch =
+      patch.lastError !== undefined &&
+      nextError.length === 0 &&
+      (nonNegInt(precheck.errorStreak, 0) > 0 || precheck.wakeErrorPending === true);
     if (
+      !shouldCountError &&
+      !isClearingErrorPatch &&
       nextState === precheck.state &&
       nextActivity === precheck.activity &&
       nextError === precheck.lastError &&
@@ -1411,9 +1691,34 @@ class BoardStore {
       member.activity = nextActivity;
       changed = true;
     }
-    if (patch.lastError !== undefined && member.lastError !== nextError) {
-      member.lastError = nextError;
-      changed = true;
+    if (patch.lastError !== undefined) {
+      if (member.lastError !== nextError) {
+        member.lastError = nextError;
+        changed = true;
+      }
+      if (nextError.length > 0) {
+        if (member.wakeErrorPending) {
+          member.wakeErrorPending = false;
+          changed = true;
+        }
+        if (patch.countError !== false) {
+          member.errorStreak = nonNegInt(member.errorStreak, 0) + 1;
+          this.state.errorStreak = nonNegInt(this.state.errorStreak, 0) + 1;
+          changed = true;
+        }
+      } else {
+        if (member.wakeErrorPending) {
+          member.wakeErrorPending = false;
+          changed = true;
+        }
+        if (nonNegInt(member.errorStreak, 0) > 0) {
+          member.errorStreak = 0;
+          changed = true;
+        }
+        if (this._clampGlobalErrorStreak()) {
+          changed = true;
+        }
+      }
     }
     if (patch.pendingWakeup !== undefined && Boolean(member.pendingWakeup) !== Boolean(patch.pendingWakeup)) {
       member.pendingWakeup = Boolean(patch.pendingWakeup);
@@ -1630,10 +1935,14 @@ class BoardStore {
     if (!author || author.killed) {
       throw new Error(`发帖方 "${authorName}" 不在活跃集群花名册中`);
     }
-    const body = String(text ?? '').trim();
-    if (!body) {
+    const rawBody = String(text ?? '').trim();
+    if (!rawBody) {
       throw new Error('post_message 的消息内容不能为空');
     }
+    const doneNorm = options.suppressDoorbells === true
+      ? { text: rawBody, rewritten: false }
+      : normalizeWorkerDoneTag(author.name, rawBody);
+    const body = doneNorm.text;
 
     const channelName = options.channel ? normalizeChannelName(options.channel) : 'main';
     const chObj = this._getChannel(channelName);
@@ -1644,34 +1953,110 @@ class BoardStore {
       throw new Error(`目标频道 "#${channelName}" 已归档，禁止继续发帖`);
     }
 
-    const doorbells = parseMessageDoorbells(body, this._membersMap(), this._channelsMap());
+    const suppressDoorbells = options.suppressDoorbells === true;
+    const doorbells = suppressDoorbells
+      ? { mentions: [], channelMentions: [], broadcast: false }
+      : parseMessageDoorbells(body, this._membersMap(), this._channelsMap());
+    const markedDone = !suppressDoorbells && isDonePost(author.name, channelName, body);
+
+    const effectiveThreshold =
+      options.offloadThreshold === Infinity || options.offloadThreshold === false
+        ? Infinity
+        : Number.isSafeInteger(options.offloadThreshold) && options.offloadThreshold > 0
+          ? options.offloadThreshold
+          : this.offloadThreshold;
+    const explicitPreview =
+      Number.isSafeInteger(options.offloadPreviewChars) && options.offloadPreviewChars > 0
+        ? options.offloadPreviewChars
+        : null;
+    const effectivePreviewChars =
+      explicitPreview !== null
+        ? explicitPreview
+        : Number.isFinite(effectiveThreshold) && effectiveThreshold < this.offloadPreviewChars
+          ? Math.max(64, Math.floor(effectiveThreshold * 0.6))
+          : this.offloadPreviewChars;
+
     const nowMs = Date.now();
     const seq = this.state.head + 1;
+    const originalLength = body.length;
+    const shouldOffload =
+      Number.isFinite(effectiveThreshold) && originalLength > effectiveThreshold;
+
+    let storedText = body;
+    let offloaded = false;
+    let attachmentPath = '';
+    let attachmentFile = '';
+    if (shouldOffload) {
+      this._assertDiskLockOwned();
+      attachmentFile = path.join(this.dir, 'attachments', `seq-${seq}.md`);
+      // Keep the actual filename local, including during rollback. Never send
+      // the user's home prefix to the board, UI or ACP tool receipt.
+      const rel = path.relative(os.homedir(), attachmentFile);
+      attachmentPath = !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep)
+        ? path.join('~', rel) : attachmentFile;
+      atomicWriteTextSync(attachmentFile, body);
+      storedText = buildOffloadedPreview(body, attachmentPath, effectivePreviewChars);
+      offloaded = true;
+    }
+
     const message = {
       seq,
       channel: channelName,
       agent: author.name,
-      text: body,
+      text: storedText,
       mentions: doorbells.mentions,
       channelMentions: doorbells.channelMentions,
       broadcast: doorbells.broadcast,
       time: formatTime(nowMs),
       timestampMs: nowMs,
+      ...(offloaded
+        ? {
+            offloaded: true,
+            attachmentPath,
+            originalLength,
+          }
+        : {}),
     };
 
-    const markedDone = isDonePost(author.name, channelName, body);
-
     // Durability first: append the record, and only then mutate in-memory state.
-    // A failed append leaves memory unchanged, so no ghost message can exist.
-    this._appendMessageRecord(message);
+    // A failed append rolls back any freshly written attachment and leaves memory
+    // unchanged, so neither a ghost message nor an orphan attachment can survive.
+    try {
+      this._appendMessageRecord(message);
+    } catch (appendErr) {
+      if (offloaded && attachmentFile) {
+        try {
+          if (fs.existsSync(attachmentFile)) fs.unlinkSync(attachmentFile);
+        } catch {
+          // best-effort orphan rollback
+        }
+      }
+      throw appendErr;
+    }
 
     this.state.head = seq;
     this.messages.push(message);
     author.lastPostSeq = seq;
     author.lastPostTime = message.time;
+    author.errorStreak = 0;
+    author.wakeErrorPending = false;
+    // Only a non-coordinator, non-monitor worker posting real output resets global errorStreak
+    // unconditionally; coordinator retry prompts and monitor alerts clamp against active member errors.
+    if (author.name !== 'coordinator' && !isMonitorRoleOrName(author.name, author.role)) {
+      this.state.errorStreak = 0;
+    } else {
+      this._clampGlobalErrorStreak();
+    }
     if (author.lastReadSeq === seq - 1) {
       author.lastReadSeq = seq;
     }
+    const offloadMeta = offloaded
+      ? {
+          offloaded: true,
+          attachmentPath,
+          originalLength,
+        }
+      : {};
     if (markedDone) {
       this.state.done = true;
       author.waitSince = seq;
@@ -1688,20 +2073,26 @@ class BoardStore {
         message,
         head: seq,
         markedDone: true,
+        rewrittenDoneTag: false,
         wakeTargets: [],
         pendingTargets: [],
+        ...offloadMeta,
       };
     }
 
-    const { wakeTargets, pendingTargets } = this._computeWakeOutcome(message);
+    const { wakeTargets, pendingTargets } = suppressDoorbells
+      ? { wakeTargets: [], pendingTargets: [] }
+      : this._computeWakeOutcome(message);
     this._persistState();
 
     return {
       message,
       head: seq,
       markedDone,
+      rewrittenDoneTag: doneNorm.rewritten,
       wakeTargets,
       pendingTargets,
+      ...offloadMeta,
     };
   }
 
@@ -1983,11 +2374,35 @@ class BoardStore {
   }
 
   /**
+   * Keep global `state.errorStreak` bounded by the total `errorStreak` across
+   * active (non-killed) members so killing or recovering the last failing member
+   * always converges global `error_streak` to 0 instead of triggering false alarms.
+   */
+  _clampGlobalErrorStreak() {
+    let activeSum = 0;
+    for (const m of this.state.members) {
+      if (!m || m.killed) continue;
+      activeSum += nonNegInt(m.errorStreak, 0);
+    }
+    const cur = nonNegInt(this.state.errorStreak, 0);
+    if (cur > activeSum) {
+      this.state.errorStreak = activeSum;
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Phase 2 (success): the prompt was accepted into the member inbox, so the
    * cursor may advance. A newer doorbell that arrived meanwhile keeps the
    * pending flag set for a follow-up wake.
+   *
+   * `options.clearErrorStreak` defaults to `true` for standalone API compatibility;
+   * callers distinguishing wake-delivery failures from turn-execution failures pass
+   * `{ clearErrorStreak: member.wakeErrorPending === true }` so a fresh wake does
+   * not erase an active multi-turn execution error streak before the new turn runs.
    */
-  ackWakeDelivery(memberName, maxSeq) {
+  ackWakeDelivery(memberName, maxSeq, options = {}) {
     this._ensureWriter();
     const member = this.getMember(memberName);
     this._wakingMembers.delete(memberName);
@@ -2005,6 +2420,16 @@ class BoardStore {
           this.doesMessageTriggerMember(member, msg, member.wakeMode !== 'all')
       );
     member.pendingWakeup = hasNewer;
+    const clearErrorStreak = options?.clearErrorStreak !== false;
+    if (clearErrorStreak) {
+      const wasWakeError = member.wakeErrorPending === true;
+      member.wakeErrorPending = false;
+      member.errorStreak = 0;
+      if (wasWakeError) {
+        member.lastError = '';
+      }
+      this._clampGlobalErrorStreak();
+    }
     this._persistState();
     return { member, pendingWakeup: hasNewer };
   }
@@ -2021,8 +2446,13 @@ class BoardStore {
     member.pendingWakeup = true;
     // A kill that landed during the delivery window is terminal: a failed wake
     // must never resurrect a killed member as 'stopped'.
-    if (!member.killed && MEMBER_STATES.includes(fallbackState) && fallbackState !== 'killed') {
-      member.state = fallbackState;
+    if (!member.killed) {
+      if (MEMBER_STATES.includes(fallbackState) && fallbackState !== 'killed') {
+        member.state = fallbackState;
+      }
+      member.wakeErrorPending = true;
+      member.errorStreak = nonNegInt(member.errorStreak, 0) + 1;
+      this.state.errorStreak = nonNegInt(this.state.errorStreak, 0) + 1;
     }
     member.activity = '';
     if (errMsg !== undefined) {
@@ -2071,7 +2501,74 @@ class BoardStore {
     return waiters;
   }
 
+  /**
+   * Zero-disk-cost tail scan computing consecutive strictly-alternating 1-on-1
+   * peer `@` handoffs at the tail of `this.messages`:
+   * - Stops immediately on any `coordinator` message (coordinator intervened).
+   * - Skips `monitor` messages (patrol/alert posts neither break nor add to streak).
+   * - Stops on broadcast, channel doorbell, multi-target mentions, or mentions of
+   *   `coordinator`/`monitor`.
+   * - Returns `{ pingPongStreak: edgeCount, pingPongPair: [a, b] }` when `edgeCount >= 2`,
+   *   otherwise `{ pingPongStreak: 0, pingPongPair: null }`.
+   */
+  _computePingPongStreak() {
+    const membersMap = this._membersMap();
+    const isMonitor = (name) => {
+      const m = membersMap.get(name);
+      return isMonitorRoleOrName(name, m?.role);
+    };
+
+    let activePairKey = '';
+    let activePair = null;
+    let prevAuthor = '';
+    let edgeCount = 0;
+
+    for (let i = this.messages.length - 1; i >= 0; i -= 1) {
+      const msg = this.messages[i];
+      if (!msg || typeof msg.agent !== 'string') break;
+      const author = msg.agent;
+      if (author === 'coordinator') break;
+      if (isMonitor(author)) continue;
+      const rawMentions = Array.isArray(msg.mentions) ? msg.mentions : [];
+      const rawChannelMentions = Array.isArray(msg.channelMentions) ? msg.channelMentions : [];
+      // Non-coordinator zero-doorbell heartbeat/progress posts neither break nor increment peer ping-pong streaks.
+      if (rawMentions.length === 0 && rawChannelMentions.length === 0 && msg.broadcast !== true) {
+        continue;
+      }
+      if (msg.broadcast === true) break;
+      if (rawChannelMentions.length > 0) break;
+
+      const nonSelf = rawMentions.filter((t) => typeof t === 'string' && t && t !== author);
+      if (nonSelf.length !== 1) break;
+      const target = nonSelf[0];
+      if (target === 'coordinator' || isMonitor(target)) break;
+
+      const pair = [author, target].sort();
+      const pairKey = `${pair[0]}<->${pair[1]}`;
+      if (!activePairKey) {
+        activePairKey = pairKey;
+        activePair = pair;
+        prevAuthor = author;
+        edgeCount = 1;
+      } else if (pairKey === activePairKey && author !== prevAuthor) {
+        edgeCount += 1;
+        prevAuthor = author;
+      } else {
+        break;
+      }
+    }
+
+    if (edgeCount >= 2 && activePair) {
+      return { pingPongStreak: edgeCount, pingPongPair: activePair };
+    }
+    return { pingPongStreak: 0, pingPongPair: null };
+  }
+
   _publicMessage(msg) {
+    const isOffloaded =
+      msg.offloaded === true &&
+      typeof msg.attachmentPath === 'string' &&
+      msg.attachmentPath.length > 0;
     return {
       seq: msg.seq,
       channel: msg.channel,
@@ -2081,6 +2578,13 @@ class BoardStore {
       channelMentions: [...(msg.channelMentions || [])],
       broadcast: Boolean(msg.broadcast),
       time: msg.time,
+      ...(isOffloaded
+        ? {
+            offloaded: true,
+            attachmentPath: msg.attachmentPath,
+            originalLength: nonNegInt(msg.originalLength, msg.text.length),
+          }
+        : {}),
     };
   }
 
@@ -2090,10 +2594,14 @@ class BoardStore {
     const effectiveLimit = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 500) : 20;
 
     if (status === true) {
+      const { pingPongStreak, pingPongPair } = this._computePingPongStreak();
       return {
         head: this.state.head,
         title: this.state.title,
         done: Boolean(this.state.done),
+        ping_pong_streak: pingPongStreak,
+        ...(pingPongPair ? { ping_pong_pair: pingPongPair } : {}),
+        error_streak: nonNegInt(this.state.errorStreak, 0),
         channels: this.state.channels.map((c) => ({
           name: c.name,
           topic: c.topic,
@@ -2130,6 +2638,9 @@ class BoardStore {
             : {}),
           ...(m.activity ? { activity: m.activity } : {}),
           ...(m.lastError ? { last_error: m.lastError } : {}),
+          ...(!m.killed && nonNegInt(m.errorStreak, 0) > 0
+            ? { error_streak: nonNegInt(m.errorStreak, 0) }
+            : {}),
         })),
       };
     }
@@ -2232,6 +2743,8 @@ class BoardStore {
 class SwarmStoreManager {
   constructor(options = {}) {
     this.baseDir = options.baseDir || path.join(os.homedir(), '.dsh', 'swarm');
+    this.offloadThreshold = options.offloadThreshold;
+    this.offloadPreviewChars = options.offloadPreviewChars;
     this.stores = new Map();
     this.memberIndex = new Map();
     this.globalListeners = new Set();
@@ -2343,7 +2856,13 @@ class SwarmStoreManager {
   getOrCreateStore(coordinatorSessionId) {
     let store = this.stores.get(coordinatorSessionId);
     if (!store) {
-      store = new BoardStore(coordinatorSessionId, { baseDir: this.baseDir });
+      store = new BoardStore(coordinatorSessionId, {
+        baseDir: this.baseDir,
+        ...(this.offloadThreshold !== undefined ? { offloadThreshold: this.offloadThreshold } : {}),
+        ...(this.offloadPreviewChars !== undefined
+          ? { offloadPreviewChars: this.offloadPreviewChars }
+          : {}),
+      });
       this.stores.set(coordinatorSessionId, store);
       this._bindStore(store);
     }
@@ -2387,12 +2906,20 @@ module.exports = {
   RESERVED_NAMES,
   MEMBER_NAME_PATTERN,
   CHANNEL_NAME_PATTERN,
+  DEFAULT_AUTO_OFFLOAD_THRESHOLD,
+  DEFAULT_OFFLOAD_PREVIEW_CHARS,
   sanitizeDirSegment,
   atomicWriteJsonSync,
+  atomicWriteTextSync,
+  sliceUtf16Safe,
+  closeUnclosedCodeFence,
+  buildOffloadedPreview,
   validateMemberBaseName,
   expandAddSpecs,
   stripCodeForDoorbells,
+  stripDoorbellsToBareNames,
   parseMessageDoorbells,
+  normalizeWorkerDoneTag,
   isMonitorRoleOrName,
   isDonePost,
   MEMBER_BACKENDS,

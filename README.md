@@ -22,8 +22,8 @@
 
 | 能力 | 说明 |
 | --- | --- |
-| 共享留言板与频道 | `#main` 默认频道 + 按领域划分的 `#channel`；`board.jsonl` 追加写 + `state.json` 原子替换 + `writer.lock` 单写者互斥，半截尾行自愈 |
-| 门铃路由 | `@name`、`@组前缀`（展开 `prefix-1..k`）、`@#channel`（显式拒绝 `@#main`）、`@all`；正文代码块内的 `@` 不算门铃 |
+| 共享留言板与频道 | `#main` 默认频道 + 按领域划分的 `#channel`；`board.jsonl` 追加写 + `state.json` 原子替换 + `writer.lock` 单写者互斥，半截尾行自愈；超长帖（默认 >12000 字符）自动原子落盘 `attachments/seq-<n>.md`，板面仅留安全摘要与路径指针防 Context DoS |
+| 门铃路由与异常观测 | `@name`、`@组前缀`（展开 `prefix-1..k`）、`@#channel`（显式拒绝 `@#main`）、`@all`；正文代码块内的 `@` 不算门铃；`read_board{status:true}` 零成本暴露同伴乒乓连击（`ping_pong_streak`）与连续报错（`error_streak`），`monitor` 命中阈值自动向 `@coordinator` 告警 |
 | 零轮询休眠 | `swarm_wait` 排他屏障 + `concludeTurn`；被唤醒时用 `agent.followup`（冷态先 `ctx.agents.resume`）精准唤醒 |
 | 动态工具暴露 | 未建群时只暴露 `swarm`；建群后才暴露 `post_message` / `read_board` / `swarm_wait` |
 | 右侧栏面板 | `dsh-resource://swarm/<sessionId>` 实时渲染 **留言流 / 成员花名册 / @mention 拓扑图**，长留言折叠，顶栏快捷入口与聊天内深链胶囊 |
@@ -91,17 +91,31 @@ npm install dsh-agy-swarm
 
 拦截发生在所有入口：显式 `model`、**省略 `model` 继承协调员当前路由**、以及 `swarm{action:"model"}` 热切。匹配大小写不敏感，`provider/model` 与裸 `model` 名都参与判定。宿主模型目录里不存在的 provider 会按「未配置 provider」当场拒绝，绝不会把一个不存在的后端静默塞给子代理。详见 [配置](./docs/configuration.md#模型派发权限allowedmodels--blockedmodels)。
 
-## 可选外部 ACP 队友（零耦合软探测 `dsh-agy-acp`）
+## 可选外部 ACP 主会话与队友（零耦合软探测 `dsh-agy-acp`）
 
-从 `0.3.0` 起，本插件在保持纯原生 DSH 多智能体集群 100% 干净零回归的基础上，通过 `ctx.get('agyAcp')` 软探测可选扩展 `dsh-agy-acp`：
+从 `0.3.0` 起，本插件在保持纯原生 DSH 多智能体集群 100% 干净零回归的基础上，通过 `ctx.get('agyAcp')` 软探测可选扩展 `dsh-agy-acp`（并于 `0.4.0` 补齐 ACP 主会话协调员支持）：
 
 - **未安装 `dsh-agy-acp` 时**：纯原生行为、协调员/Worker 提示词、`swarm{action:"models"}`、设置页均零泄漏、无假模型；若显式或继承请求 `agy-acp/<model>` / `agy/<model>` 会当场明确报错提示安装扩展，绝不落入原生 DSH Worker 导致缺少留言板工具死锁；
 - **已安装 `dsh-agy-acp` 时**：
   - `swarm{action:"models"}` 默认零子进程通过 `peekModels()` 并入 `agy-acp/<id>` 条目（`all:true` 可调用 `listModels({ probe: true })` 并失败降级），同样受 `strictAllowlist` / `allowedModels` / `blockedModels` 约束；
-  - `swarm{action:"add"}` 支持 `model: "agy-acp/<model>"`（兼容 `agy/<model>` 简写）与可选 `agy_mode?: "plan" | "accept-edits" | "auto" | "default"`，遵循父会话 Plan / 只读沙盒权限夹逼（只收紧不提权）；
-  - 通过官方 ACP `mcpServers` 注入零依赖 Stdio MCP 桥（`src/mcp-stdio-entry.js` → `src/mcp-bridge-server.js`），仅暴露 `read_board` / `post_message`，采用一次性 32B 随机 Bearer Token（SHA-256 + `timingSafeEqual`）、五重校验、服务端绑定成员名、轮次结束后立即吊销删除落盘文件；
-  - 支持实时 `agyLive` 阶段、`agyUsage` 累计 Token 账单渲染，以及四种结局收敛（主动发帖 / 纯文本自动补 `@` 归档 / 空输出附脱敏 `deniedActions` / 失败取消不代发）；
-  - **协调员边界说明**：`agy-acp/*` 为合规 UI / 子代理通道，严格遵循 Antigravity ToS 不向 AGY 暴露 DSH 原生工具（包括 `swarm` 与 `swarm_wait`），因此只能用作 Swarm Worker 队友，**不能**用作 Swarm 协调员主模型。
+  - `swarm{action:"add"}` 支持 `model: "agy-acp/<model>"`（兼容 `agy/<model>` 简写）、可选 `agy_mode?: "plan" | "accept-edits" | "auto" | "default"` 与 `wait_for?`（搭配 `wait: true`），遵循父会话 Plan / 只读沙盒权限夹逼（只收紧不提权）；成员名与已 `kill` 的墓碑记录碰撞时默认报错并给出建议替补名，显式传 `replaceKilled: true` 可把旧记录归档为 `<name>@killed-<ts>` 后复用 `<name>`（活跃成员仍严格禁止覆盖）；
+  - **角色化零依赖 Stdio MCP 桥（`src/mcp-stdio-entry.js` → `src/mcp-bridge-server.js`）**：按成员角色严格分权，统一采用一次性 32B 随机 Bearer Token（SHA-256 + `timingSafeEqual`）、五重校验、服务端绑定成员身份，轮次结束后立即吊销并删除落盘凭据：
+    - **ACP 队友（Worker）**：按成员派生隔离服务名 `dsh_swarm_bridge_<8hex>`，仅暴露 `read_board` / `post_message`（调用集群管理接口返回 `403`）；
+    - **ACP 主会话协调员（Coordinator）**：通过 `ctx.agyAcp.registerChatTurnProvider` 按主会话派生 `dsh_swarm_coord_<8hex>`（`--role coordinator`），仅暴露 `swarm` / `read_board` / `post_message` / `swarm_wait` 四工具（仍严格遵循合规边界，不向 AGY 暴露其他 DSH 原生工具）。支持普通对话免 `/swarm` 直接拉起集群、`/swarm <任务>`、混派原生 DSH Worker 与 `agy-acp/*` 队友，以及主会话在原生模型与 `agy-acp/*` 间热切续接同一留言板；受跨引擎边界约束，ACP 协调员不支持 `fork: true`，并单调继承主会话 `planMode` / `sandboxMode` 权限（`/plan` 或 `read-only` 下禁止越权派发可写成员）；
+  - 支持实时 `agyLive` 阶段、`agyUsage` 累计 Token 账单渲染，以及四种结局收敛（主动发帖 / 纯文本兜底归档（剥离同伴门铃、至多提醒 `@coordinator`）/ 空输出附脱敏 `deniedActions` / 失败取消不代发）。
+  - `swarm{action:"model"}` 的外部 ACP 边界：只能在 `agy-acp/…` 之间无损热切，与 DSH 原生模型互切一律报错（需 `kill` 后重新 `add`）；**修改 `agy_mode` 时必须同时显式传现有的 ACP `model`**——原生协调员省略 `model` 会因解析不出目标模型而报错，ACP 主会话协调员省略 `model` 则会把目标静默换成协调员自己的模型；`working` 成员须等其进入休眠后再切，`killed` 成员须重建。
+
+### 外部 ACP 成员恢复顺序
+
+成员停止却未交付时，先查 `swarm{action:"status"}` 的 `members[]` 再决定动作。**`stopped` 不是完成证明**：它只说明本轮已经结束，不代表工作已完成。也不要在核实前重建成员或扩大权限。
+
+| 现象 | 优先处理 |
+| --- | --- |
+| 审查员写报告被拒 | 留在 `plan`，发结论与定位；长报告交给派单指定的可写成员整理，审查员核对后署结论。不要为了写报告放开写权限 |
+| 作者能改文件，不能跑命令 | 保留作者与上下文，把命令、工作目录、预期结果转交具备终端能力的成员或协调员代跑；不为单次测试切换 `auto` 或扩大权限 |
+| 停止且没有新帖 | 查 `members[]` 的 `state`、`last_error`（仅非空时出现）、`last_post_seq`、`activation_count`、上下文重置提示与实际产物。失败或取消不会代发残缺回复；**未发帖（`postCount === 0`）且空输出**会停在 `stopped` 并写入 `last_error`（成员被拒后仍发帖或自动归档时该字段会被清空，故须同时核对帖子与产物）。确认未重复执行后再续接 |
+| 同一 ACP 成员确需改职责 | 仅对非 `working`、非 `killed` 成员生效：`swarm{action:"model"}` 在 `agy-acp/…` 之间热切，**务必同时显式传现有 ACP `model` 与新 `agy_mode`**，否则目标模型会被误解析；若 `last_error` 非空，即使模型未变也会尝试自动续跑一轮，且若投递异常模型/模式已落盘不回滚，操作前先核对状态 |
+| 必须重建 | 先核实未交接产物与文件所有权。`kill` 不等于释放名字：仅当在线工具定义声明 `replaceKilled` 时才可显式归档已终止记录并同名重建（不要使用未入 schema 的别名），否则换名；不得覆盖活跃成员 |
 
 ## 诚实边界
 
@@ -124,8 +138,8 @@ src/protocol.js           前后端共享快照协议与 Typert 描述符
 src/board-store.js        留言板存储引擎、门铃路由、权限状态机
 src/prompts.js            协调员技能 / Worker 简报 / 巡检技能正文
 src/redaction.js          凭据、Token、个人主目录路径脱敏
-src/mcp-bridge-server.js  可选外部 ACP 队友专属 Loopback HTTP 留言板桥（一次性 Bearer Token + 五重校验）
-src/mcp-stdio-entry.js    零依赖 Stdio MCP Server 入口（仅暴露 read_board / post_message）
+src/mcp-bridge-server.js  可选外部 ACP 角色化 Loopback HTTP 留言板桥（一次性 Bearer Token + 五重校验）
+src/mcp-stdio-entry.js    零依赖 Stdio MCP Server 入口（Worker 仅暴露 read_board / post_message；Coordinator 暴露四工具）
 docs/                     配置、参考、开发与变更日志
 ```
 
@@ -133,7 +147,9 @@ docs/                     配置、参考、开发与变更日志
 
 ```bash
 npm run check                                   # 全量 node --check
-npm test                                        # 三个离线套件（Windows 沙盒用 --test-isolation=none）
+npm test                                        # 全部四个离线套件
+npm run test:sandbox                            # 不派生子进程
+npm run test:spawn                              # 仅运行子进程集成测试
 npm run test:ci                                 # 同一套件的 CI 版，不带 --test-isolation
 npm pack --dry-run --json                       # 打包清单预演
 ```

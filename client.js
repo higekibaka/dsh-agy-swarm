@@ -455,15 +455,29 @@
     if (!isPlainObject(raw)) return null;
     const seq = Number.isFinite(raw.seq) ? Number(raw.seq) : 0;
     if (seq <= 0) return null;
+    const text = typeof raw.text === 'string' ? raw.text : String(raw.text ?? '');
+    const attachmentPath = typeof raw.attachmentPath === 'string' ? raw.attachmentPath : '';
+    const offloaded = raw.offloaded === true && attachmentPath.length > 0;
+    const originalLength =
+      Number.isSafeInteger(raw.originalLength) && raw.originalLength >= 0
+        ? raw.originalLength
+        : text.length;
     return {
       seq,
       channel: typeof raw.channel === 'string' && raw.channel.trim() ? raw.channel.trim() : 'main',
       agent: typeof raw.agent === 'string' && raw.agent.trim() ? raw.agent.trim() : 'unknown',
-      text: typeof raw.text === 'string' ? raw.text : String(raw.text ?? ''),
+      text,
       mentions: Array.isArray(raw.mentions) ? raw.mentions.filter((m) => typeof m === 'string' && m) : [],
       channelMentions: Array.isArray(raw.channelMentions) ? raw.channelMentions.filter((c) => typeof c === 'string' && c) : [],
       broadcast: raw.broadcast === true,
       time: typeof raw.time === 'string' ? raw.time : '',
+      ...(offloaded
+        ? {
+            offloaded: true,
+            attachmentPath,
+            originalLength,
+          }
+        : {}),
     };
   }
 

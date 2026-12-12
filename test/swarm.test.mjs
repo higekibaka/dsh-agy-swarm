@@ -8,6 +8,8 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
+const diskAttachment = (value) => value.startsWith('~' + path.sep)
+  ? path.join(os.homedir(), value.slice(2)) : value;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
@@ -5067,6 +5069,575 @@ test('42. 模型派发权限：省略 model 继承协调员默认路由被禁时
       { agent: env.coordinatorAgent }
     );
     assert.equal(ok.added[0].model, 'deepseek/deepseek-chat');
+  } finally {
+    await env.disposeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('43. Worker post_message [done] 自动改写为 [READY] 与 >4500 字符长帖告警', async () => {
+  const tmpDir = makeTempDir();
+  const env = createMockHostEnv(tmpDir, process.cwd());
+  try {
+    const swarmTool = env.registeredTools.get('swarm').tool;
+    const postTool = env.registeredTools.get('post_message').tool;
+
+    const added = await swarmTool.execute(
+      { action: 'add', name: 'builder', brief: '实现模块' },
+      { agent: env.coordinatorAgent }
+    );
+    const workerAgent = env.agentsMap.get(added.added[0].sessionId);
+    const store = env.mounted.controller.stores.getOrLoadStore(env.coordinatorAgent.id);
+
+    // 1. Worker 开头 [done]（含前置 @coordinator 与换行）必须被改写为 [READY]，且不得结项
+    const r1 = await postTool.execute(
+      { text: '@coordinator\n[done] 模块实现完成，单测全绿' },
+      { agent: workerAgent }
+    );
+    assert.equal(r1.rewritten_done_to_ready, true);
+    assert.ok(typeof r1.warning === 'string' && r1.warning.includes('[READY]'));
+    assert.equal(store.state.done, false, 'Worker 发 [done] 绝不可把集群置为 done');
+    const msg1 = store.messages.find((m) => m.seq === r1.seq);
+    assert.equal(msg1.text, '@coordinator\n[READY] 模块实现完成，单测全绿');
+    assert.deepEqual(msg1.mentions, ['coordinator']);
+
+    // 2. Worker 单行 @peer [DONE] 也必须改写
+    const r2 = await postTool.execute({ text: '[DONE] 另一条收尾' }, { agent: workerAgent });
+    assert.equal(r2.rewritten_done_to_ready, true);
+    assert.equal(store.messages.find((m) => m.seq === r2.seq).text, '[READY] 另一条收尾');
+
+    // 3. 正文中段提及 [done] 不得误改写
+    const r3 = await postTool.execute(
+      { text: '@coordinator [READY] 等待协调员最后发 [done] 结项' },
+      { agent: workerAgent }
+    );
+    assert.equal(r3.rewritten_done_to_ready, undefined);
+    assert.equal(r3.warning, undefined);
+    assert.equal(
+      store.messages.find((m) => m.seq === r3.seq).text,
+      '@coordinator [READY] 等待协调员最后发 [done] 结项'
+    );
+
+    // 4. 超过 4500 字符的长帖必须在回执里给出 1 行外置 .tmp/<task>/CONTRACT.md 告警；<=4500 无告警
+    const exactLimitText = '@coordinator ' + 'a'.repeat(4500 - '@coordinator '.length);
+    const rExact = await postTool.execute({ text: exactLimitText }, { agent: workerAgent });
+    assert.equal(rExact.warning, undefined);
+
+    const longText = '@coordinator ' + 'b'.repeat(4600);
+    const rLong = await postTool.execute({ text: longText }, { agent: workerAgent });
+    assert.ok(typeof rLong.warning === 'string' && rLong.warning.includes('.tmp/<task>/CONTRACT.md'));
+    assert.equal(rLong.warnings.length, 1);
+
+    // 5. Coordinator 发 [done] 仍正常结项且不改写
+    const rCoordDone = await postTool.execute(
+      { text: '[done] 全量结项' },
+      { agent: env.coordinatorAgent }
+    );
+    assert.equal(rCoordDone.marked_done, true);
+    assert.equal(rCoordDone.rewritten_done_to_ready, undefined);
+    assert.equal(store.state.done, true);
+  } finally {
+    await env.disposeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('44. 已 kill 墓碑成员名提示建议替补名与 replaceKilled: true 归档复用（活跃成员拒覆盖）', async () => {
+  const tmpDir = makeTempDir();
+  const env = createMockHostEnv(tmpDir, process.cwd());
+  try {
+    const swarmTool = env.registeredTools.get('swarm').tool;
+
+    const first = await swarmTool.execute(
+      { action: 'add', name: 'smith', brief: '第一轮任务' },
+      { agent: env.coordinatorAgent }
+    );
+    const store = env.mounted.controller.stores.getOrLoadStore(env.coordinatorAgent.id);
+    const firstSessionId = first.added[0].sessionId;
+
+    // 活跃成员即使传 replaceKilled: true 也绝不允许覆盖，且给出建议名 smith-2
+    await assert.rejects(
+      () =>
+        swarmTool.execute(
+          { action: 'add', name: 'smith', brief: '误覆盖', replaceKilled: true },
+          { agent: env.coordinatorAgent }
+        ),
+      (err) => /活跃花名册/.test(err.message) && /smith-2/.test(err.message)
+    );
+
+    // kill 后再次 add 不传 replaceKilled：报错给出具体建议名 smith-2 与 replaceKilled: true 提示
+    await swarmTool.execute({ action: 'kill', name: 'smith' }, { agent: env.coordinatorAgent });
+    await assert.rejects(
+      () =>
+        swarmTool.execute(
+          { action: 'add', name: 'smith', brief: '第二轮任务' },
+          { agent: env.coordinatorAgent }
+        ),
+      (err) => /smith-2/.test(err.message) && /replaceKilled:\s*true/.test(err.message)
+    );
+
+    // 若 smith-2 也被占用，建议名应自动递增为 smith-3
+    await swarmTool.execute(
+      { action: 'add', name: 'smith-2', brief: '占位' },
+      { agent: env.coordinatorAgent }
+    );
+    await assert.rejects(
+      () =>
+        swarmTool.execute(
+          { action: 'add', name: 'smith', brief: '第二轮任务' },
+          { agent: env.coordinatorAgent }
+        ),
+      (err) => /smith-3/.test(err.message)
+    );
+
+    // 传 replaceKilled: true：旧记录安全归档为 smith@killed-<ts>，新成员以 smith 入册并正常工作
+    const replaced = await swarmTool.execute(
+      { action: 'add', name: 'smith', brief: '重生任务', replaceKilled: true },
+      { agent: env.coordinatorAgent }
+    );
+    assert.equal(replaced.added[0].name, 'smith');
+    assert.notEqual(replaced.added[0].sessionId, firstSessionId);
+
+    const currentSmith = store.getMember('smith');
+    assert.ok(currentSmith && !currentSmith.killed && currentSmith.sessionId === replaced.added[0].sessionId);
+    const archivedOld = store.state.members.find((m) => m.sessionId === firstSessionId);
+    assert.ok(archivedOld, '旧墓碑记录必须保留在花名册中供审计');
+    assert.equal(archivedOld.killed, true);
+    assert.match(archivedOld.name, /^smith@killed-\d+/);
+    assert.equal(archivedOld.archivedFromName, 'smith');
+  } finally {
+    await env.disposeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('release: duplicate names with unsafe integer suffixes always make progress', () => {
+  const name = 'worker-9007199254740992';
+  let probes = 0;
+  const taken = { getMember(candidate) {
+    assert.ok(++probes < 5, 'candidate search stalled');
+    return candidate === name;
+  } };
+  const next = BoardStore.prototype.suggestReplacementMemberName.call(taken, name);
+  assert.notEqual(next, name);
+  assert.equal(boardStoreMod.validateMemberBaseName(next), next);
+  assert.equal(BoardStore.prototype.suggestReplacementMemberName.call(taken, 'worker-2'), 'worker-3');
+});
+
+test('release: reused names cannot inherit control of helpers or channels', () => {
+  const baseDir = makeTempDir();
+  let board = new BoardStore('owner-test', { baseDir });
+  try {
+    board.ensureCoordinator({ cwd: baseDir });
+    board.registerMember({ name: 'owner', sessionId: 'original' });
+    board.registerMember({ name: 'child', sessionId: 'child', addedBy: 'owner' });
+    board.manageChannel('owner', { channelAction: 'create', channel: 'owned' });
+    board.markMemberKilled('coordinator', 'owner');
+    board.registerMember({ name: 'owner', sessionId: 'replacement', replaceKilled: true });
+    for (let i = 0; i < 2; ++i) {
+      if (i) {
+        board.close();
+        board = new BoardStore('owner-test', { baseDir });
+      }
+      for (const action of ['kill', 'model', 'channel-member']) {
+        assert.throws(() => board.assertPermission('owner', action, 'child'), /权限不足/);
+      }
+      assert.throws(() => board.manageChannel('owner', { channelAction: 'archive', channel: 'owned' }), /权限不足/);
+      assert.equal(board.assertPermission('coordinator', 'kill', 'child').name, 'child');
+    }
+  } finally {
+    board.close();
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('release: offload pointers hide the home directory but files remain readable', (t) => {
+  const home = makeTempDir();
+  t.mock.method(os, 'homedir', () => home);
+  const board = new BoardStore('private-home');
+  try {
+    board.ensureCoordinator({ cwd: home });
+    const body = 'x'.repeat(12001);
+    const result = board.postMessage('coordinator', body);
+    assert.equal(result.attachmentPath, path.join('~', '.dsh', 'swarm', 'private-home', 'attachments', 'seq-1.md'));
+    assert.ok(!result.message.text.includes(home));
+    assert.equal(fs.readFileSync(path.join(home, result.attachmentPath.slice(2)), 'utf8'), body);
+  } finally {
+    board.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('45. 超长帖自动落盘 attachments/seq-<n>.md：全文门铃/改写、UTF-16/代码围栏安全、回滚、协议镜像与冷重启保真', async () => {
+  assert.equal(boardStoreMod.DEFAULT_AUTO_OFFLOAD_THRESHOLD, 12000);
+  assert.equal(boardStoreMod.DEFAULT_OFFLOAD_PREVIEW_CHARS, 1500);
+
+  // 纯函数单元校验：UTF-16 代理对绝不被劈断；未闭合 ``` 与 ~~~ 围栏均自动闭合
+  const emojiStr = 'a'.repeat(9) + '🚀' + 'b'.repeat(5); // '🚀' 占索引 9..10
+  const safeSlice = boardStoreMod.sliceUtf16Safe(emojiStr, 10);
+  assert.equal(safeSlice, 'a'.repeat(9), '高代理位落在截断边界时必须退 1 位避免产生孤立 surrogate');
+  assert.equal(boardStoreMod.sliceUtf16Safe(emojiStr, 11), 'a'.repeat(9) + '🚀');
+
+  const closedTicks = boardStoreMod.closeUnclosedCodeFence('intro\n```js\nconst x = 1;');
+  assert.ok(closedTicks.endsWith('\n```'), '未闭合反引号代码围栏必须补全闭合');
+  const closedTildes = boardStoreMod.closeUnclosedCodeFence('intro\n~~~~python\nx = 1');
+  assert.ok(closedTildes.endsWith('\n~~~~'), '未闭合波浪线代码围栏必须按等长补全闭合');
+  const alreadyClosed = 'ok\n```js\n1\n```\nend';
+  assert.equal(boardStoreMod.closeUnclosedCodeFence(alreadyClosed), alreadyClosed);
+
+  const tmpDir = makeTempDir();
+  const env = createMockHostEnv(tmpDir, process.cwd());
+  try {
+    const swarmTool = env.registeredTools.get('swarm').tool;
+    const postTool = env.registeredTools.get('post_message').tool;
+
+    const addB = await swarmTool.execute(
+      { action: 'add', name: 'builder', brief: '实现功能' },
+      { agent: env.coordinatorAgent }
+    );
+    const addR = await swarmTool.execute(
+      { action: 'add', name: 'reviewer', brief: '独立审查' },
+      { agent: env.coordinatorAgent }
+    );
+    const builderAgent = env.agentsMap.get(addB.added[0].sessionId);
+    const store = env.mounted.controller.stores.getOrLoadStore(env.coordinatorAgent.id);
+
+    // 让 reviewer 进入 waiting 以便验证尾部 @reviewer 门铃确实能唤醒它
+    store.prepareWait('reviewer', { since: store.state.head, mentionsOnly: true });
+
+    // (1) 原生 post_message > 12000 字符：全文先做 Worker [done]->[READY] 与尾部 @reviewer 门铃解析，再原子落盘
+    const bigFenceBody =
+      '@coordinator\n[done] 超长实现报告\n```js\n' +
+      'const line = "payload";\n'.repeat(560) +
+      '```\n尾部交接给 @reviewer 请审查。';
+    assert.ok(bigFenceBody.length > 12000);
+    const rBig = await postTool.execute({ text: bigFenceBody }, { agent: builderAgent });
+
+    assert.equal(rBig.offloaded, true);
+    assert.equal(rBig.rewritten_done_to_ready, true);
+    assert.equal(
+      rBig.original_length,
+      bigFenceBody.length + 1,
+      '[done] -> [READY] 改写后长度 +1，original_length 必须与落盘全文一致'
+    );
+    assert.ok(
+      typeof rBig.attachment_path === 'string' &&
+        rBig.attachment_path.endsWith(path.join('attachments', `seq-${rBig.seq}.md`))
+    );
+    assert.ok(fs.existsSync(diskAttachment(rBig.attachment_path)), '附件文件必须真实落盘');
+    assert.ok(
+      typeof rBig.warning === 'string' &&
+        rBig.warning.includes('已自动落盘') &&
+        !rBig.warning.includes('.tmp/<task>/CONTRACT.md'),
+      '已自动落盘时回执应明确告知已落盘，避免重复提醒手动落盘'
+    );
+    assert.ok(rBig.woken.includes('reviewer'), '尾部 @reviewer 门铃必须在截断前用全文解析并唤醒');
+    assert.equal(store.state.done, false, 'Worker 超长 [done] 仍不得触发集群结项');
+
+    const persistedAttachment = fs.readFileSync(diskAttachment(rBig.attachment_path), 'utf8');
+    assert.ok(persistedAttachment.startsWith('@coordinator\n[READY] 超长实现报告'));
+    assert.ok(persistedAttachment.includes('尾部交接给 @reviewer 请审查。'));
+
+    const storedMsg = store.messages.find((m) => m.seq === rBig.seq);
+    assert.equal(storedMsg.offloaded, true);
+    assert.equal(storedMsg.attachmentPath, rBig.attachment_path);
+    assert.equal(storedMsg.originalLength, persistedAttachment.length);
+    assert.ok(storedMsg.text.includes(`[AUTO-OFFLOADED: original=${persistedAttachment.length} chars -> ${rBig.attachment_path}]`));
+    assert.ok(storedMsg.text.includes('\n```\n\n[AUTO-OFFLOADED:'), '截断落在代码块内时必须先闭合围栏再接指针');
+    assert.deepEqual(storedMsg.mentions.sort(), ['coordinator', 'reviewer']);
+
+    // (2) suppressDoorbells: true 超长落盘绝不二次引入门铃
+    const suppressedBody = '说明文字 ' + 'x'.repeat(500) + ' reviewer';
+    const supRes = store.postMessage('builder', suppressedBody, {
+      suppressDoorbells: true,
+      offloadThreshold: 200,
+      offloadPreviewChars: 100,
+    });
+    assert.equal(supRes.offloaded, true);
+    assert.deepEqual(supRes.message.mentions, []);
+    assert.deepEqual(supRes.message.channelMentions, []);
+    assert.equal(supRes.message.broadcast, false);
+    assert.deepEqual(supRes.wakeTargets, []);
+
+    // (3) _appendMessageRecord 失败时必须回滚删除刚写的孤儿附件且不改内存 head
+    const headBeforeFail = store.state.head;
+    const expectedRollbackPath = path.join(store.dir, 'attachments', `seq-${headBeforeFail + 1}.md`);
+    const origAppend = store._appendMessageRecord.bind(store);
+    store._appendMessageRecord = () => {
+      throw new Error('simulated ENOSPC');
+    };
+    try {
+      assert.throws(
+        () =>
+          store.postMessage('builder', '@reviewer ' + 'z'.repeat(400), {
+            offloadThreshold: 120,
+            offloadPreviewChars: 60,
+          }),
+        /simulated ENOSPC/
+      );
+    } finally {
+      store._appendMessageRecord = origAppend;
+    }
+    assert.equal(store.state.head, headBeforeFail, '追加失败时 head 不得前进');
+    assert.equal(fs.existsSync(expectedRollbackPath), false, '追加失败时必须回滚删除孤儿附件');
+
+    // (4) Host protocol.js 与 Client client.js 镜像归一化严格 JSON-safe（无 undefined）
+    const snap = store.toSnapshot();
+    const snapOffloaded = snap.messages.find((m) => m.seq === rBig.seq);
+    assert.equal(snapOffloaded.offloaded, true);
+    assert.equal(snapOffloaded.attachmentPath, rBig.attachment_path);
+    assert.equal(snapOffloaded.originalLength, persistedAttachment.length);
+    const snapNormal = snap.messages.find((m) => m.seq === addB.added[0].brief_seq);
+    assert.equal('offloaded' in snapNormal, false, '非落盘消息不得带多余/undefined 键');
+
+    const clientSnap = clientMod.normalizeSwarmSnapshot(snap, env.coordinatorAgent.id);
+    const clientOffloaded = clientSnap.messages.find((m) => m.seq === rBig.seq);
+    assert.deepEqual(clientOffloaded, snapOffloaded, 'client.js 与 protocol.js 必须对称镜像落盘元数据');
+
+    // (5) Coordinator 超长 [done] 仍正常结项并落盘；close() 不删附件；冷重启完整保真
+    const bigDoneText = '[done] 最终完整验收结论\n' + '明细行\n'.repeat(120);
+    const rDone = store.postMessage('coordinator', bigDoneText, {
+      offloadThreshold: 150,
+      offloadPreviewChars: 80,
+    });
+    assert.equal(rDone.markedDone, true);
+    assert.equal(rDone.offloaded, true);
+    assert.equal(store.state.done, true);
+    assert.ok(fs.existsSync(diskAttachment(rDone.attachmentPath)));
+
+    store.close();
+    assert.equal(fs.existsSync(diskAttachment(rBig.attachment_path)), true, 'close() 绝不可删除附件');
+    assert.equal(fs.existsSync(diskAttachment(rDone.attachmentPath)), true, 'close() 绝不可删除结项附件');
+
+    const reloaded = new BoardStore(env.coordinatorAgent.id, { baseDir: tmpDir });
+    const reloadedMsg = reloaded.messages.find((m) => m.seq === rBig.seq);
+    assert.equal(reloadedMsg.offloaded, true);
+    assert.equal(reloadedMsg.attachmentPath, rBig.attachment_path);
+    assert.equal(reloadedMsg.originalLength, persistedAttachment.length);
+    reloaded.close();
+  } finally {
+    await env.disposeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('46. read_board{status:true} 暴露 ping_pong_streak / error_streak，修复同错误早退与 monitor 告警升级', async () => {
+  const tmpDir = makeTempDir();
+  const env = createMockHostEnv(tmpDir, process.cwd());
+  try {
+    const swarmTool = env.registeredTools.get('swarm').tool;
+    const readTool = env.registeredTools.get('read_board').tool;
+
+    const addB = await swarmTool.execute(
+      { action: 'add', name: 'builder', brief: '施工' },
+      { agent: env.coordinatorAgent }
+    );
+    const addR = await swarmTool.execute(
+      { action: 'add', name: 'reviewer', brief: '审查' },
+      { agent: env.coordinatorAgent }
+    );
+    await swarmTool.execute(
+      { action: 'add', name: 'architect', brief: '架构' },
+      { agent: env.coordinatorAgent }
+    );
+    await swarmTool.execute(
+      { action: 'add', name: 'monitor', brief: '巡检守护' },
+      { agent: env.coordinatorAgent }
+    );
+
+    const store = env.mounted.controller.stores.getOrLoadStore(env.coordinatorAgent.id);
+    const builderSid = addB.added[0].sessionId;
+
+    // (1) 初始态：ping_pong_streak=0、error_streak=0，不输出 ping_pong_pair
+    let st = await readTool.execute({ status: true }, { agent: env.coordinatorAgent });
+    assert.equal(st.ping_pong_streak, 0);
+    assert.equal('ping_pong_pair' in st, false);
+    assert.equal(st.error_streak, 0);
+
+    // (2) 单条同伴互 @（edgeCount=1）不构成乒乓；严格交替 6 次 -> ping_pong_streak=6
+    store.postMessage('builder', '@reviewer 交接 1');
+    st = store.readBoard('monitor', { status: true });
+    assert.equal(st.ping_pong_streak, 0);
+
+    store.postMessage('reviewer', '@builder 返工 1');
+    // 非 coordinator 零门铃心跳帖（无 @、无广播、无频道门铃）：不打断也不累加同伴连击（P1-1）
+    store.postMessage('builder', 'builder: >3m heartbeat running build and tests...');
+    store.postMessage('builder', '@reviewer 交接 2');
+    // monitor 中间发巡检帖：不打断也不累加同伴连击
+    store.postMessage('monitor', '@coordinator 巡检观察');
+    store.postMessage('reviewer', '@builder 返工 2');
+    store.postMessage('reviewer', 'reviewer: >3m heartbeat checking diff...');
+    store.postMessage('builder', '@reviewer 交接 3');
+    store.postMessage('reviewer', '@builder 返工 3');
+
+    st = await swarmTool.execute({ action: 'status' }, { agent: env.coordinatorAgent });
+    assert.equal(st.ping_pong_streak, 6, 'swarm{action:"status"} 必须继承 ping_pong_streak（且零门铃心跳帖不截断）');
+    assert.deepEqual(st.ping_pong_pair, ['builder', 'reviewer']);
+
+    // 同一作者连发两次（非严格交替）-> 打断连击（仅剩末尾 1 条 reviewer->@builder）
+    store.postMessage('reviewer', '@builder 补充一句');
+    assert.equal(store.readBoard('monitor', { status: true }).ping_pong_streak, 0);
+
+    // 紧接着 builder->@reviewer 与 reviewer->@builder，与前一条 reviewer->@builder 形成 3 交替连击
+    store.postMessage('builder', '@reviewer R1');
+    store.postMessage('reviewer', '@builder R2');
+    assert.equal(store.readBoard('monitor', { status: true }).ping_pong_streak, 3);
+
+    store.postMessage('coordinator', '@builder 协调员介入拍板');
+    assert.equal(store.readBoard('monitor', { status: true }).ping_pong_streak, 0);
+
+    store.postMessage('builder', '@reviewer R3');
+    store.postMessage('reviewer', '@builder R4');
+    assert.equal(store.readBoard('monitor', { status: true }).ping_pong_streak, 2);
+    store.postMessage('builder', '@reviewer @architect 多目标升级');
+    assert.equal(store.readBoard('monitor', { status: true }).ping_pong_streak, 0);
+
+    store.postMessage('builder', '@reviewer R5');
+    store.postMessage('reviewer', '@builder R6');
+    assert.equal(store.readBoard('monitor', { status: true }).ping_pong_streak, 2);
+    store.postMessage('builder', '@all 全体同步');
+    assert.equal(store.readBoard('monitor', { status: true }).ping_pong_streak, 0);
+
+    // (3) error_streak：failWakeDelivery + 同文案 lastError 绕过早退累加 + 冷重启保真 + 精准归零
+    store.failWakeDelivery('builder', 'same network error', 'stopped');
+    store.updateMemberRuntimeState(builderSid, { lastError: 'same network error' });
+    store.updateMemberRuntimeState(builderSid, { lastError: 'same network error' });
+
+    const errStatus = await swarmTool.execute({ action: 'status' }, { agent: env.coordinatorAgent });
+    assert.equal(errStatus.error_streak, 3, '相同 lastError 文案连续写入不得因早退漏累加 error_streak');
+    const builderRow = errStatus.members.find((m) => m.name === 'builder');
+    assert.equal(builderRow.error_streak, 3);
+    assert.equal(builderRow.last_error, 'same network error');
+
+    // monitor 发告警帖绝不误清全局 error_streak
+    store.postMessage('monitor', '@coordinator [alert] builder error_streak=3');
+    assert.equal(store.readBoard('coordinator', { status: true }).error_streak, 3);
+
+    // 冷重启后 error_streak 持久化保留
+    store.releaseWriterLock();
+    const reopened = new BoardStore(env.coordinatorAgent.id, { baseDir: tmpDir });
+    const reopenedStatus = reopened.readBoard('coordinator', { status: true });
+    assert.equal(reopenedStatus.error_streak, 3);
+    assert.equal(reopenedStatus.members.find((m) => m.name === 'builder').error_streak, 3);
+
+    // ackWakeDelivery 清零唯一报错成员后，全局 error_streak 随之收敛至 0（P0-1）
+    reopened.ackWakeDelivery('builder', reopened.state.head);
+    assert.equal(reopened.readBoard('coordinator', { status: true }).members.find((m) => m.name === 'builder').error_streak, undefined);
+    assert.equal(reopened.readBoard('coordinator', { status: true }).error_streak, 0);
+
+    // 仅成员自身清错且无其他活跃报错成员 -> 全局同样收敛为 0；若仍有另一活跃成员报错，非 monitor postMessage 归零全局
+    const reviewerSid = addR.added[0].sessionId;
+    reopened.updateMemberRuntimeState(builderSid, { lastError: 'transient err' });
+    assert.equal(reopened.readBoard('coordinator', { status: true }).members.find((m) => m.name === 'builder').error_streak, 1);
+    reopened.updateMemberRuntimeState(builderSid, { lastError: '' });
+    assert.equal(reopened.readBoard('coordinator', { status: true }).members.find((m) => m.name === 'builder').error_streak, undefined);
+    assert.equal(reopened.readBoard('coordinator', { status: true }).error_streak, 0);
+
+    reopened.updateMemberRuntimeState(reviewerSid, { lastError: 'reviewer err' });
+    assert.equal(reopened.readBoard('coordinator', { status: true }).error_streak, 1);
+    reopened.postMessage('builder', '@coordinator 已恢复正常');
+    assert.equal(reopened.readBoard('coordinator', { status: true }).error_streak, 0);
+    reopened.close();
+
+    // (4) prompts.js：MONITOR_SKILL_CONTENT 与 [AUTO-OFFLOADED: 指针说明校验
+    assert.ok(promptsMod.MONITOR_SKILL_CONTENT.includes('ping_pong_streak >= 6'));
+    assert.ok(promptsMod.MONITOR_SKILL_CONTENT.includes('error_streak >= 3'));
+    assert.ok(promptsMod.MONITOR_SKILL_CONTENT.includes('last_post_seq'));
+    assert.ok(promptsMod.COORDINATOR_SKILL_CONTENT.includes('[AUTO-OFFLOADED:'));
+    assert.ok(
+      promptsMod.buildWorkerSystemPrompt({ memberName: 'w1', coordinatorSessionId: 'c1' }).includes('[AUTO-OFFLOADED:')
+    );
+    assert.ok(
+      promptsMod.buildAgyWorkerPromptEnvelope({ member: { name: 'w1', agyMode: 'plan' }, isInitial: true, body: 'hi' }).includes('[AUTO-OFFLOADED:')
+    );
+  } finally {
+    await env.disposeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('47. error_streak 端到端生命周期：单轮双事件去重(+1)、多轮连续失败累进至 3、kill/静默恢复收敛顶层归零', async () => {
+  const tmpDir = makeTempDir();
+  const env = createMockHostEnv(tmpDir, process.cwd());
+  try {
+    const swarmTool = env.registeredTools.get('swarm').tool;
+    const postTool = env.registeredTools.get('post_message').tool;
+
+    const addBad = await swarmTool.execute(
+      { action: 'add', name: 'flaky', brief: '执行任务' },
+      { agent: env.coordinatorAgent }
+    );
+    await swarmTool.execute(
+      { action: 'add', name: 'healthy', brief: '健康成员仍在干活' },
+      { agent: env.coordinatorAgent }
+    );
+    const flakySid = addBad.added[0].sessionId;
+    const flakyAgent = env.agentsMap.get(flakySid);
+    const store = env.mounted.controller.stores.getOrLoadStore(env.coordinatorAgent.id);
+
+    // Turn 1：单轮触发 agent/request-error（含同轮重试）+ turn/end(error) -> 必须去重只计 +1（P0-2）
+    await env.ctx.emit('agent/request-error', { agent: flakyAgent, failure: new Error('502 Bad Gateway') });
+    await env.ctx.emit('agent/request-error', { agent: flakyAgent, failure: new Error('502 Bad Gateway retry') });
+    await env.ctx.emit('session/event', flakyAgent.session, {
+      type: 'turn/end',
+      data: { reason: { kind: 'error', error: new Error('502 Bad Gateway') } },
+    });
+
+    let st = store.readBoard('coordinator', { status: true });
+    assert.equal(st.error_streak, 1, '单轮 request-error + turn/end(error) 绝不可双算为 2');
+    assert.equal(st.members.find((m) => m.name === 'flaky').error_streak, 1);
+
+    // Turn 2 & Turn 3：经真实 post_message -> _wakeMember 再次唤醒并连续报错 -> 必须真实累进 1 -> 2 -> 3（P0-3）
+    for (const expectedStreak of [2, 3]) {
+      const wakeRes = await postTool.execute(
+        { text: `@flaky 重试第 ${expectedStreak} 轮` },
+        { agent: env.coordinatorAgent }
+      );
+      assert.deepEqual(wakeRes.woken, ['flaky']);
+      // 刚唤醒入队（尚未跑完本轮）：不得提前抹掉上轮执行错误连击！
+      assert.equal(
+        store.getMember('flaky').errorStreak,
+        expectedStreak - 1,
+        '唤醒入队开跑前绝不可过早清零执行期 errorStreak'
+      );
+
+      await env.ctx.emit('agent/request-error', { agent: flakyAgent, failure: new Error('502 Bad Gateway') });
+      await env.ctx.emit('session/event', flakyAgent.session, {
+        type: 'turn/end',
+        data: { reason: { kind: 'error', error: new Error('502 Bad Gateway') } },
+      });
+      st = store.readBoard('coordinator', { status: true });
+      assert.equal(st.members.find((m) => m.name === 'flaky').error_streak, expectedStreak);
+      assert.equal(st.error_streak, expectedStreak);
+    }
+
+    // P0-1a：当故障成员被 kill 且剩余活跃成员（healthy）无错时，顶层 error_streak 立即归零
+    await swarmTool.execute({ action: 'kill', name: 'flaky' }, { agent: env.coordinatorAgent });
+    st = store.readBoard('coordinator', { status: true });
+    assert.equal(st.error_streak, 0, '故障成员被 kill 后全员零错误，顶层 error_streak 必须收敛为 0');
+    assert.equal(st.members.find((m) => m.name === 'flaky').error_streak, undefined);
+
+    // P0-1b：原生成员无错 turn/end(completed) 静默结轮时，清零自身与顶层 error_streak
+    const addRec = await swarmTool.execute(
+      { action: 'add', name: 'recovering', brief: '测试无错结轮恢复' },
+      { agent: env.coordinatorAgent }
+    );
+    const recAgent = env.agentsMap.get(addRec.added[0].sessionId);
+    await env.ctx.emit('session/event', recAgent.session, {
+      type: 'turn/end',
+      data: { reason: { kind: 'error', error: new Error('transient') } },
+    });
+    assert.equal(store.readBoard('coordinator', { status: true }).error_streak, 1);
+
+    await postTool.execute({ text: '@recovering 再试一次' }, { agent: env.coordinatorAgent });
+    await env.ctx.emit('session/event', recAgent.session, {
+      type: 'turn/end',
+      data: { reason: { kind: 'completed' } },
+    });
+    st = store.readBoard('coordinator', { status: true });
+    assert.equal(st.error_streak, 0, '无错 turn/end(completed) 恢复后顶层 error_streak 必须归零');
+    assert.equal(st.members.find((m) => m.name === 'recovering').error_streak, undefined);
+    assert.equal(st.members.find((m) => m.name === 'recovering').last_error, undefined);
   } finally {
     await env.disposeAll();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -4,7 +4,7 @@
  * 覆盖：
  *   1. 未安装可选扩展 dsh-agy-acp 时零泄漏（提示词、默认模型清单、设置页保持纯原生）；
  *   2. lastError / activity / 错误回包的脱敏；
- *   3. 插件身份（包名、0.4.0 版本、零硬依赖、patch 与设置页命名空间一致）；
+ *   3. 插件身份（包名、0.5.0 版本、零硬依赖、patch 与设置页命名空间一致）；
  *   4. 仓库内不留个人路径、私有模型清单与兄弟目录相对引用；
  *   5. 模型派发权限（Config / 纯函数 / 路由解析 / 目录 / 协议 / 设置页）。
  */
@@ -95,7 +95,7 @@ test('成员 error/activity 写入点都经过脱敏', () => {
   assert.match(indexSource, /activity: redactActivityText\(/, 'activity 写入必须脱敏');
 });
 
-test('插件身份：清单 0.4.0、零硬耦合依赖、patch 与设置页命名空间一致', () => {
+test('插件身份：清单 0.5.0、零硬耦合依赖、patch 与设置页命名空间一致', () => {
   assert.equal(protocol.PLUGIN_ID, 'dsh-agy-swarm');
   assert.equal(protocol.SWARM_SETTINGS_ID, 'dsh-agy-swarm');
   assert.equal(protocol.SWARM_SETTINGS_NS, 'settings.dshAgySwarm');
@@ -104,7 +104,7 @@ test('插件身份：清单 0.4.0、零硬耦合依赖、patch 与设置页命�
 
   const pkg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'package.json'), 'utf8'));
   assert.equal(pkg.name, 'dsh-agy-swarm');
-  assert.equal(pkg.version, '0.4.0', '版本号必须升级为 0.4.0');
+  assert.equal(pkg.version, '0.5.0', '版本号必须升级为 0.5.0');
   assert.equal(pkg.private, undefined, '公开发布版不得保留 private');
   assert.equal(pkg.license, 'MIT');
   assert.equal(pkg.author, 'higekibaka');
@@ -394,12 +394,26 @@ test('Config：allowedModels / blockedModels 默认空数组、强校验与 vola
   assert.deepEqual(readVal(empty.value.blockedModels), []);
   assert.equal(swarm.isSwarmModelAllowed(empty.value, 'any/model'), true, '默认必须不拦任何模型');
 
-  // d) Config 只剩模型派发权限三项
+  // d) Config 含模型派发权限三项 + 可选配额降级映射（均默认空，开源零硬编码）
   assert.deepEqual(
     Object.keys(swarm.SWARM_CONFIG_DEFAULTS).sort(),
-    ['allowedModels', 'blockedModels', 'strictAllowlist'],
-    'Config 只管理模型派发权限'
+    ['allowedModels', 'blockedModels', 'quotaFallbackModels', 'strictAllowlist'],
+    'Config 仅包含模型派发权限与可选配额降级映射'
   );
+  assert.deepEqual(readVal(empty.value.quotaFallbackModels), {});
+
+  // quotaFallbackModels 校验：仅接受 string->string 映射，拒绝数组/非字符串值
+  const fallbackOk = standard.validate({
+    quotaFallbackModels: { ' agy-acp/model-a ': ' agy-acp/model-b ', 'agy-acp/same': 'agy-acp/same' },
+  });
+  assert.ok(fallbackOk && fallbackOk.value, JSON.stringify(fallbackOk));
+  assert.deepEqual(swarm.normalizeSwarmConfig(fallbackOk.value).quotaFallbackModels, {
+    'agy-acp/model-a': 'agy-acp/model-b',
+  });
+  const fallbackBadArray = standard.validate({ quotaFallbackModels: ['a', 'b'] });
+  assert.ok(Array.isArray(fallbackBadArray.issues) && fallbackBadArray.issues.length > 0);
+  const fallbackBadVal = standard.validate({ quotaFallbackModels: { 'agy-acp/a': 123 } });
+  assert.ok(Array.isArray(fallbackBadVal.issues) && fallbackBadVal.issues.length > 0);
 
   // 合法数组：trim + 大小写不敏感去重（保留首次写法）
   const withRules = standard.validate({

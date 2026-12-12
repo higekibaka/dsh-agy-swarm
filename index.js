@@ -43,7 +43,9 @@ const {
 const {
   expandAddSpecs,
   isMonitorRoleOrName,
+  normalizeWorkerDoneTag,
   parseMessageDoorbells,
+  stripDoorbellsToBareNames,
   SwarmStoreManager,
 } = require('./src/board-store.js');
 
@@ -113,9 +115,91 @@ const AGY_PROGRESS_THROTTLE_MS = 500;
 const AGY_AUTO_ARCHIVE_TAG = '[自动归档 · 未显式调用 post_message]';
 const AGY_SILENT_NOOP_RE = /^\[(?:noop|休眠)\]$/i;
 const AGY_EMPTY_TURN_MESSAGE = 'agy 本轮未调用 post_message 且未输出任何文本';
+const LONG_POST_WARN_THRESHOLD = 4500;
+const AGY_QUOTA_ERROR_RE =
+  /\b429\b|resource_exhausted|quota[\s_-]*(?:exhausted|exceeded|limit|depleted)|rate[\s_-]*limit|too many requests|配额(?:耗尽|用尽|不足|已满|超限)|额度(?:耗尽|用尽|不足|已满|超限)/i;
+const AGY_TRANSITIONAL_ACK_ONLY_RE =
+  /^(?:已?收到|明白|好的|了解|收到并继续休眠|ok|ack|acknowledged|noted|got it|待命中?|继续休眠|继续等待|保持休眠|进入休眠|无需操作|无需回复|无事可做)[，,。.!！\s]*$/i;
+const AGY_TRANSITIONAL_IDLE_RE =
+  /^(?:(?:已?收到|明白|好的|了解|ok|ack|acknowledged|noted|got it)[，,。.!！\s]*)*(?:(?:我也?)?(?:无需(?:操作|回复|处理)|无事可做|暂无(?:新)?(?:任务|工作|需要)|继续(?:休眠|等待|待命)|保持(?:休眠|等待|待命)|进入休眠|待命中?|no action(?: needed| required)?|nothing to do|standing by|staying idle|continuing to wait|will wait)[，,。.!！\s]*)+$/i;
 
 function isAgySilentNoopOutput(text) {
   return typeof text === 'string' && AGY_SILENT_NOOP_RE.test(text.trim());
+}
+
+/** 识别空内容、`[noop]`/`[休眠]` 或纯过渡/待命寒暄（不值得唤醒 `@coordinator`）。 */
+function isAgyTransitionalAutoArchiveOutput(text) {
+  if (typeof text !== 'string') return true;
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (isAgySilentNoopOutput(trimmed)) return true;
+  if (trimmed.length > 100) return false;
+  // 去掉开头或收尾的纯称呼（如 `收到 peer-b，继续休眠` 中的称呼）再判定是否为纯过渡语句
+  const stripped = trimmed
+    .replace(/^(?:@?[a-z][a-z0-9_-]{0,47}[，,：:\s]+)+/i, '')
+    .replace(/^(?:已?收到|明白|好的|了解|ok|ack|noted)\s+@?[a-z][a-z0-9_-]{0,47}[，,。.!！\s]*/i, '')
+    .trim();
+  if (!stripped) return true;
+  if (isAgySilentNoopOutput(stripped)) return true;
+  return AGY_TRANSITIONAL_ACK_ONLY_RE.test(stripped) || AGY_TRANSITIONAL_IDLE_RE.test(stripped);
+}
+
+/** 构造 post_message 工具回执中的服务端护栏提示（Worker `[done]` 自动改写、超长帖自动落盘与软告警）。 */
+function buildPostMessageReceiptNotes({
+  rewrittenDoneTag = false,
+  textLength = 0,
+  offloaded = false,
+  attachmentPath = '',
+  originalLength = 0,
+} = {}) {
+  const warnings = [];
+  if (rewrittenDoneTag === true) {
+    warnings.push(
+      'Worker post_message 不可使用 [done]（仅 coordinator 结项专用），服务端已自动改写为 [READY]。'
+    );
+  }
+  const effectiveOriginalLength =
+    offloaded === true && Number.isSafeInteger(originalLength) && originalLength > 0
+      ? originalLength
+      : textLength;
+  if (offloaded === true && attachmentPath) {
+    warnings.push(
+      `本帖正文长度为 ${effectiveOriginalLength} 字符，服务端已自动落盘至 ${attachmentPath}，留言板仅保留安全摘要与路径指针（无需再次手动落盘）。`
+    );
+  } else if (Number.isSafeInteger(textLength) && textLength > LONG_POST_WARN_THRESHOLD) {
+    warnings.push(
+      `本帖正文长度为 ${textLength} 字符（超过 ${LONG_POST_WARN_THRESHOLD} 字符建议阈值）：请将长契约/长报告落盘至 .tmp/<task>/CONTRACT.md，板面仅发路径指针与核心结论。`
+    );
+  }
+  return {
+    ...(rewrittenDoneTag === true ? { rewritten_done_to_ready: true } : {}),
+    ...(offloaded === true && attachmentPath
+      ? {
+          offloaded: true,
+          attachment_path: attachmentPath,
+          original_length: effectiveOriginalLength,
+        }
+      : {}),
+    ...(warnings.length > 0 ? { warnings, warning: warnings.join('\n') } : {}),
+  };
+}
+
+/** 判定一次外部 ACP 轮次失败是否属于配额耗尽 / 429 错误（用户取消/主动 abort 绝不误判）。 */
+function isAgyQuotaExhaustedError(failure, result) {
+  if (failure?.name === 'AbortError' || result?.status === 'cancelled') return false;
+  if (failure?.status === 429 || failure?.statusCode === 429 || result?.statusCode === 429) {
+    return true;
+  }
+  const combined = [
+    failure ? extractErrorMessage(failure) : '',
+    typeof result?.error === 'string' ? result.error : '',
+    typeof result?.detail === 'string' ? result.detail : '',
+    typeof result?.stopReason === 'string' ? result.stopReason : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+  if (!combined) return false;
+  return AGY_QUOTA_ERROR_RE.test(combined);
 }
 
 /** 仅识别行首为 `[自动归档 · ...]` 或 `@<收件人> [自动归档 · ...]` 的自动归档帖，避免正文引用误判。 */
@@ -141,7 +225,7 @@ const NODE_RUNTIME_RELATIVE_DIRS = Object.freeze([
 /* Config（Standard Schema + .volatile() 热更新）                        */
 /* ------------------------------------------------------------------ */
 
-/** 运行时配置默认值：只剩「模型派发权限」三项，其余字段已随外部后端一并移除。 */
+/** 运行时配置默认值：模型派发权限 + 可选配额自动降级映射，开源默认均为空（零私人模型硬编码）。 */
 const SWARM_CONFIG_DEFAULTS = Object.freeze({
   /**
    * 模型派发权限：开源默认完全放行。
@@ -150,11 +234,14 @@ const SWARM_CONFIG_DEFAULTS = Object.freeze({
    * - `allowedModels`：`[]` 且 `strictAllowlist === false` = 不启用白名单；
    *   非空 = 仅允许列表内模型。
    * - `blockedModels`：黑名单优先，命中即一律禁止派发。
+   * - `quotaFallbackModels`：可选配额耗尽/429 自动降级映射（`{ "<fromModel>": "<toModel>" }`），
+   *   外部 ACP 成员单轮命中配额/429 错误时自动原地切换模型并重试一次，默认空对象。
    * 本插件绝不硬编码任何具体模型名，规则完全由用户在自己的设置里决定。
    */
   strictAllowlist: false,
   allowedModels: Object.freeze([]),
   blockedModels: Object.freeze([]),
+  quotaFallbackModels: Object.freeze({}),
 });
 
 /** 手写 Standard Schema：宿主 schemastery 不可用时的零依赖兜底。 */
@@ -163,6 +250,11 @@ function makeFallbackConfigSchema() {
     { key: 'strictAllowlist', kind: 'boolean', fallback: SWARM_CONFIG_DEFAULTS.strictAllowlist },
     { key: 'allowedModels', kind: 'modelRules', fallback: SWARM_CONFIG_DEFAULTS.allowedModels },
     { key: 'blockedModels', kind: 'modelRules', fallback: SWARM_CONFIG_DEFAULTS.blockedModels },
+    {
+      key: 'quotaFallbackModels',
+      kind: 'modelMap',
+      fallback: SWARM_CONFIG_DEFAULTS.quotaFallbackModels,
+    },
   ];
   return {
     '~standard': {
@@ -202,6 +294,28 @@ function makeFallbackConfigSchema() {
             out[field.key] = normalizeModelRuleList(raw);
             continue;
           }
+          if (field.kind === 'modelMap') {
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+              issues.push({ message: `${field.key} 必须是键值均为字符串的映射对象`, path: [field.key] });
+              continue;
+            }
+            let invalidKey = '';
+            for (const [k, v] of Object.entries(raw)) {
+              if (typeof v !== 'string') {
+                invalidKey = k;
+                break;
+              }
+            }
+            if (invalidKey) {
+              issues.push({
+                message: `${field.key}["${invalidKey}"] 必须是字符串`,
+                path: [field.key, invalidKey],
+              });
+              continue;
+            }
+            out[field.key] = normalizeQuotaFallbackModels(raw);
+            continue;
+          }
         }
         return issues.length > 0 ? { issues } : { value: out };
       },
@@ -231,14 +345,25 @@ function buildConfigSchema() {
         return null;
       }
     };
+    const modelMapField = (fallback) => {
+      if (typeof z.dict !== 'function') return null;
+      try {
+        const schema = z.dict(z.string()).default(fallback);
+        return typeof schema?.volatile === 'function' ? schema.volatile() : schema;
+      } catch {
+        return null;
+      }
+    };
     try {
       const allowedModelsField = modelRuleField([...SWARM_CONFIG_DEFAULTS.allowedModels]);
       const blockedModelsField = modelRuleField([...SWARM_CONFIG_DEFAULTS.blockedModels]);
+      const quotaFallbackField = modelMapField({ ...SWARM_CONFIG_DEFAULTS.quotaFallbackModels });
       return z.object({
         // 模型派发权限：开源默认完全放行（strictAllowlist=false 且两个列表为空）。
         strictAllowlist: z.boolean().default(SWARM_CONFIG_DEFAULTS.strictAllowlist).volatile(),
         ...(allowedModelsField ? { allowedModels: allowedModelsField } : {}),
         ...(blockedModelsField ? { blockedModels: blockedModelsField } : {}),
+        ...(quotaFallbackField ? { quotaFallbackModels: quotaFallbackField } : {}),
       });
     } catch {
       // schemastery 版本差异 → 退回零依赖兜底
@@ -277,6 +402,41 @@ function readConfigValue(raw) {
   return current;
 }
 
+/** 归一化可选配额降级映射（大小写不敏感去重，忽略空键/空值/自映射）。 */
+function normalizeQuotaFallbackModels(raw) {
+  const input = readConfigValue(raw);
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
+  const seen = new Set();
+  const out = {};
+  for (const [k, v] of Object.entries(input)) {
+    if (typeof k !== 'string' || typeof v !== 'string') continue;
+    const key = k.trim();
+    const target = v.trim();
+    if (!key || !target) continue;
+    const lowerKey = key.toLowerCase();
+    if (lowerKey === target.toLowerCase()) continue;
+    if (seen.has(lowerKey)) continue;
+    seen.add(lowerKey);
+    out[key] = target;
+  }
+  return out;
+}
+
+/** 按候选模型的全部规范键（含 `agy-acp/<id>`、`agy/<id>`、裸 `<id>`）查找配额降级目标。 */
+function resolveQuotaFallbackSpec(config, candidate) {
+  const map = normalizeQuotaFallbackModels(config?.quotaFallbackModels);
+  const entries = Object.entries(map);
+  if (entries.length === 0) return '';
+  const keys = new Set(modelRuleKeys(candidate));
+  for (const [fromKey, toModel] of entries) {
+    const ruleKeys = modelRuleKeys(fromKey);
+    if (ruleKeys.some((rk) => keys.has(rk))) {
+      return toModel;
+    }
+  }
+  return '';
+}
+
 /** 只取 Swarm 运行期真正消费的字段（避免把无关键灌进 controller）。 */
 function normalizeSwarmConfig(raw) {
   const input = raw && typeof raw === 'object' ? raw : {};
@@ -284,6 +444,7 @@ function normalizeSwarmConfig(raw) {
     strictAllowlist: readConfigValue(input.strictAllowlist) === true,
     allowedModels: normalizeModelRuleList(input.allowedModels),
     blockedModels: normalizeModelRuleList(input.blockedModels),
+    quotaFallbackModels: normalizeQuotaFallbackModels(input.quotaFallbackModels),
   };
 }
 
@@ -1942,6 +2103,19 @@ class SwarmHostController {
     this._cachedNodePath = '';
     /** 记录每个主会话最近一次协调员工具执行引擎（'dsh' | 'acp'），用于识别原生↔ACP 热切换态势同步。 */
     this._lastCoordinatorRouteEngine = new Map();
+    /** 原生 DSH 成员单轮报错去重集合（sessionId）：避免同轮 agent/request-error + turn/end(error) 重复叠加 errorStreak。 */
+    this._turnErrorCounted = new Set();
+  }
+
+  _markTurnErrorCounted(sessionId) {
+    if (!sessionId) return true;
+    if (this._turnErrorCounted.has(sessionId)) return false;
+    this._turnErrorCounted.add(sessionId);
+    return true;
+  }
+
+  _clearTurnErrorCounted(sessionId) {
+    if (sessionId) this._turnErrorCounted.delete(sessionId);
   }
 
   /** 热更新运行期配置（设置页保存 / loader/volatile-update）：不改动既有成员。 */
@@ -1960,6 +2134,7 @@ class SwarmHostController {
       return;
     }
     this.disposed = true;
+    this._turnErrorCounted.clear();
     try {
       this.disposeAbortController.abort();
     } catch {
@@ -3425,8 +3600,9 @@ class SwarmHostController {
     if (!live || typeof live.followup !== 'function') {
       throw new Error(`成员 "${member.name}" 会话不支持 followup 投递`);
     }
+    this._clearTurnErrorCounted(member.sessionId);
     live.followup(makeUserMessage(text, senderSessionId));
-    store.updateMemberRuntimeState(member.sessionId, { state: 'working', lastError: '' });
+    store.updateMemberRuntimeState(member.sessionId, { state: 'working' });
   }
 
   _formatWakeText(store, batch, stalledMembers = [], options = {}) {
@@ -3576,7 +3752,10 @@ class SwarmHostController {
           ? { batch: began.batch, triggerAuthor: this._pickTriggerAuthor(store, member, began.batch) }
           : {}
       );
-      store.ackWakeDelivery(member.name, began.maxSeq);
+      const latestBeforeAck = store.getMember(member.name);
+      store.ackWakeDelivery(member.name, began.maxSeq, {
+        clearErrorStreak: latestBeforeAck?.wakeErrorPending === true,
+      });
       return { name: member.name, woken: true, delivered_seq: began.maxSeq };
     } catch (err) {
       const message = extractErrorMessage(err) || 'unknown wake failure';
@@ -3921,11 +4100,26 @@ class SwarmHostController {
       );
     }
 
+    const replaceKilled = args?.replaceKilled === true || args?.replace_killed === true;
     const reservedNames = [];
     try {
+      const creatingSet = this.creatingNames.get(store.coordinatorSessionId);
       for (const spec of specs) {
-        if (store.getMember(spec.name)) {
-          throw new Error(`成员 "${spec.name}" 已存在于花名册中`);
+        const existing = store.getMember(spec.name);
+        if (existing) {
+          if (existing.killed && replaceKilled) {
+            // Delay archiving until model & policy validation succeed right before registerMember.
+          } else {
+            const suggested = store.suggestReplacementMemberName(spec.name, creatingSet);
+            if (existing.killed) {
+              throw new Error(
+                `成员 "${spec.name}" 已在花名册中且已 kill（历史墓碑记录）。请改用建议名称 "${suggested}"，或在 swarm{action:"add"} 中传入 replaceKilled: true 归档旧记录后复用 "${spec.name}"。`
+              );
+            }
+            throw new Error(
+              `成员 "${spec.name}" 已存在于活跃花名册中（状态：${existing.state}），不可覆盖；请改用建议名称 "${suggested}"。`
+            );
+          }
         }
         if (!this._reserveName(store, spec.name)) {
           throw new Error(
@@ -4037,6 +4231,7 @@ class SwarmHostController {
               baseCwd,
               requestedChannels,
               childDepth,
+              replaceKilled,
             })
           );
           continue;
@@ -4068,6 +4263,7 @@ class SwarmHostController {
             channels: requestedChannels,
             delegationDepth: childDepth,
             agentPreset: memberPreset,
+            replaceKilled,
           });
           registeredMember = member;
 
@@ -4363,7 +4559,22 @@ class SwarmHostController {
       this._lastCoordinatorRouteEngine.set(coordinatorSessionId, 'dsh');
     }
     const outcome = store.postMessage(callerName, args.text, { channel: args.channel });
-    const { message, head, markedDone } = outcome;
+    const {
+      message,
+      head,
+      markedDone,
+      rewrittenDoneTag,
+      offloaded,
+      attachmentPath,
+      originalLength,
+    } = outcome;
+    const receiptNotes = buildPostMessageReceiptNotes({
+      rewrittenDoneTag: rewrittenDoneTag === true,
+      textLength: message.text.length,
+      offloaded: offloaded === true,
+      attachmentPath: attachmentPath || '',
+      originalLength: originalLength || 0,
+    });
 
     if (markedDone) {
       this._clearAllMonitorTasksForSwarm(store);
@@ -4375,6 +4586,7 @@ class SwarmHostController {
         channel: message.channel,
         marked_done: true,
         woken: [],
+        ...receiptNotes,
         head,
       };
     }
@@ -4389,6 +4601,7 @@ class SwarmHostController {
       ...(pending.length > 0 ? { pending_wakeup: pending } : {}),
       ...(steered.length > 0 ? { step_notified: steered } : {}),
       ...(wakeErrors.length > 0 ? { wake_errors: wakeErrors } : {}),
+      ...receiptNotes,
       head,
     };
   }
@@ -4702,6 +4915,13 @@ class SwarmHostController {
     const text = typeof args.text === 'string' ? args.text : '';
     const channel = typeof args.channel === 'string' && args.channel ? args.channel : undefined;
     const outcome = store.postMessage(authorName, text, { channel });
+    const receiptNotes = buildPostMessageReceiptNotes({
+      rewrittenDoneTag: outcome.rewrittenDoneTag === true,
+      textLength: outcome.message.text.length,
+      offloaded: outcome.offloaded === true,
+      attachmentPath: outcome.attachmentPath || '',
+      originalLength: outcome.originalLength || 0,
+    });
     if (outcome.markedDone) {
       this._clearAllMonitorTasksForSwarm(store);
       this._shutdownAgyMembersForDone(store);
@@ -4713,6 +4933,7 @@ class SwarmHostController {
         marked_done: true,
         done: true,
         woken: [],
+        ...receiptNotes,
         head: outcome.head,
       };
     }
@@ -4725,6 +4946,7 @@ class SwarmHostController {
       ...(pending.length > 0 ? { pending_wakeup: pending } : {}),
       ...(steered.length > 0 ? { step_notified: steered } : {}),
       ...(wakeErrors.length > 0 ? { wake_errors: wakeErrors } : {}),
+      ...receiptNotes,
       head: outcome.head,
     };
   }
@@ -4802,6 +5024,7 @@ class SwarmHostController {
     baseCwd,
     requestedChannels,
     childDepth,
+    replaceKilled = false,
   }) {
     const agySvc = this._getAgyService();
     if (!agySvc || typeof agySvc.runDirectTurn !== 'function') {
@@ -4833,6 +5056,7 @@ class SwarmHostController {
         agyMode: agyPolicy.mode,
         agyFullAccess: agyPolicy.fullAccess,
         agyAccessMode: agyPolicy.accessMode,
+        replaceKilled,
       });
       registered = member;
       this._memberAbort(memberSessionId);
@@ -4991,6 +5215,7 @@ class SwarmHostController {
       });
       const promptText = buildAgyWorkerPromptEnvelope({
         member: fresh,
+        effectiveMode: turnPolicy.mode,
         coordinatorSessionId: store.coordinatorSessionId,
         body: bodyText,
         isInitial: isInitial === true || !hadPreviousSession,
@@ -5003,9 +5228,9 @@ class SwarmHostController {
         activationCount: nextCount,
         agyLive: { runId: '', phase: 'queued', pid: 0, activity: AGY_PHASE_LABELS.queued },
       });
+      this._clearTurnErrorCounted(fresh.sessionId);
       store.updateMemberRuntimeState(fresh.sessionId, {
         state: 'working',
-        lastError: '',
         activity: AGY_PHASE_LABELS.queued,
       });
       grant = bridge.issueTurnGrant({
@@ -5173,27 +5398,98 @@ class SwarmHostController {
               authFilePath: grant.authFilePath,
             });
       const autoApproveToolNames = createSwarmBridgeToolMatcher(bridgeServerName);
-      result = await agySvc.runDirectTurn({
-        workerKey: fresh.agyWorkerName,
-        cwd: fresh.cwd || undefined,
-        modelId: fresh.model,
-        mode: turnPolicy.mode,
-        accessMode: effectiveAccessMode,
-        allowedWriteRoots,
-        prompt: promptText,
-        acpSessionId: fresh.agySessionId || undefined,
-        mcpServers: [
-          {
-            name: bridgeServerName,
-            command: nodePath,
-            args: [MCP_STDIO_ENTRY, '--auth-file', grant.authFilePath],
-            env: [{ name: 'DSH_SWARM_BRIDGE_AUTH_FILE', value: grant.authFilePath }],
-          },
-        ],
-        autoApproveToolNames,
-        signal: turnSignal,
-        onProgress,
-      });
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (this._abortAgyTurnIfStale(store, member, epoch, turnSignal)) return;
+        const currentMember = store.getMember(member.name) || fresh;
+        result = null;
+        failure = null;
+        try {
+          result = await agySvc.runDirectTurn({
+            workerKey: currentMember.agyWorkerName,
+            cwd: currentMember.cwd || undefined,
+            modelId: currentMember.model,
+            mode: turnPolicy.mode,
+            accessMode: effectiveAccessMode,
+            allowedWriteRoots,
+            prompt: promptText,
+            acpSessionId: currentMember.agySessionId || undefined,
+            mcpServers: [
+              {
+                name: bridgeServerName,
+                command: nodePath,
+                args: [MCP_STDIO_ENTRY, '--auth-file', grant.authFilePath],
+                env: [{ name: 'DSH_SWARM_BRIDGE_AUTH_FILE', value: grant.authFilePath }],
+              },
+            ],
+            autoApproveToolNames,
+            signal: turnSignal,
+            onProgress,
+          });
+        } catch (err) {
+          failure = err;
+          if (err && err.partial && typeof err.partial === 'object') result = err.partial;
+        }
+
+        const completed =
+          !failure && result && result.ok !== false && result.status === 'completed';
+        if (
+          completed ||
+          attempt >= 1 ||
+          (grant?.grantState?.postCount || 0) > 0 ||
+          turnSignal?.aborted ||
+          this.disposed ||
+          store.closed ||
+          store.state?.done ||
+          !isAgyQuotaExhaustedError(failure, result)
+        ) {
+          break;
+        }
+
+        const liveMember = store.getMember(member.name);
+        if (!liveMember || liveMember.killed || (liveMember.activationEpoch || 0) !== epoch) {
+          break;
+        }
+        const fallbackSpec = resolveQuotaFallbackSpec(this.config, liveMember);
+        if (!fallbackSpec) break;
+
+        let resolvedFallback = null;
+        try {
+          resolvedFallback = this._resolveAgyModel(fallbackSpec);
+        } catch {
+          break;
+        }
+        if (
+          !resolvedFallback ||
+          !resolvedFallback.model ||
+          resolvedFallback.model.toLowerCase() === String(liveMember.model || '').toLowerCase() ||
+          !isSwarmModelAllowed(this.config, resolvedFallback)
+        ) {
+          break;
+        }
+
+        if (result?.tainted === true) {
+          try {
+            store.updateMemberAgyState(liveMember.sessionId, { agySessionId: null });
+          } catch {
+            // ignore
+          }
+        }
+        const { previousModelDisplay } = store.setMemberModel(
+          'coordinator',
+          liveMember.name,
+          resolvedFallback,
+          { pendingModelSync: false, allowWorking: true }
+        );
+        try {
+          store.postMessage(
+            'coordinator',
+            `[配额自动降级] ${liveMember.name} 模型 ${previousModelDisplay} 触发配额耗尽/429，已自动热切至 ${resolvedFallback.modelDisplay} 并重试本轮。`,
+            { suppressDoorbells: true }
+          );
+        } catch {
+          // 公告写盘失败不阻塞降级重试
+        }
+      }
     } catch (err) {
       failure = err;
       if (err && err.partial && typeof err.partial === 'object') result = err.partial;
@@ -5361,31 +5657,41 @@ class SwarmHostController {
     }
   }
 
-  /** 把漏调 post_message 的纯文本回复归档到 #main（必要时补齐 @收件人；suppressWake 时静默留档不补 @）。 */
-  _autoArchiveAgyOutput(store, member, trimmed, triggerAuthor, { suppressWake = false } = {}) {
-    let hasDoorbell = false;
+  /**
+   * 把漏调 post_message 的纯文本回复归档到 #main：
+   * - `suppressWake === true`：剥离正文内全部 `@` 门铃为裸名，并显式 `suppressDoorbells: true` 写盘
+   *   （保证 `board.jsonl` 持久化 `mentions: []` / `broadcast: false` / `channelMentions: []`，杜绝活跃同伴转 idle 或 prepareWait 时被残留门铃唤醒）；
+   * - 首次自动归档：绝不向任何同伴 worker 补 `@${triggerAuthor}` 或保留 `@peer`（全部剥为裸名）；
+   *   仅当正文非空且非 `[noop]`/纯过渡待命语句时，至多补 `@coordinator` 提醒协调员。
+   */
+  _autoArchiveAgyOutput(store, member, trimmed, _triggerAuthor, { suppressWake = false } = {}) {
+    const membersMap = store._membersMap();
+    const channelsMap = store._channelsMap();
+    if (suppressWake || isAgyTransitionalAutoArchiveOutput(trimmed)) {
+      const stripped = stripDoorbellsToBareNames(trimmed, membersMap, channelsMap, {
+        keepCoordinator: false,
+      });
+      return store.postMessage(member.name, `${AGY_AUTO_ARCHIVE_TAG}\n\n${stripped}`, {
+        suppressDoorbells: true,
+      });
+    }
+
+    const sanitized = stripDoorbellsToBareNames(trimmed, membersMap, channelsMap, {
+      keepCoordinator: true,
+    });
+    let mentionsCoordinator = false;
     let parseable = true;
     try {
-      const bells = parseMessageDoorbells(trimmed, store._membersMap(), store._channelsMap());
-      hasDoorbell =
-        bells.mentions.some((name) => name !== member.name) ||
-        bells.channelMentions.length > 0 ||
-        bells.broadcast === true;
+      const bells = parseMessageDoorbells(sanitized, membersMap, channelsMap);
+      mentionsCoordinator = bells.mentions.includes('coordinator');
     } catch {
       parseable = false;
     }
-    if (suppressWake) {
-      const body = parseable ? trimmed : fenceAroundText(trimmed);
-      return store.postMessage(member.name, `${AGY_AUTO_ARCHIVE_TAG}\n\n${body}`);
+    if (parseable && mentionsCoordinator) {
+      return store.postMessage(member.name, `${AGY_AUTO_ARCHIVE_TAG}\n${sanitized}`);
     }
-    if (parseable && hasDoorbell) {
-      return store.postMessage(member.name, `${AGY_AUTO_ARCHIVE_TAG}\n${trimmed}`);
-    }
-    let recipient = triggerAuthor || member.addedBy || 'coordinator';
-    const target = store.getMember(recipient);
-    if (!target || target.killed || target.name === member.name) recipient = 'coordinator';
-    const body = parseable ? trimmed : fenceAroundText(trimmed);
-    return store.postMessage(member.name, `@${recipient} ${AGY_AUTO_ARCHIVE_TAG}\n\n${body}`);
+    const body = parseable ? sanitized : fenceAroundText(sanitized);
+    return store.postMessage(member.name, `@coordinator ${AGY_AUTO_ARCHIVE_TAG}\n\n${body}`);
   }
 
   /** 吊销 Token 并调用 ctx.agyAcp.stopWorker 停止外部成员轮次。 */
@@ -5690,6 +5996,11 @@ function createSwarmTools(controller) {
         items: { type: 'string' },
         description:
           'Optional member names (or group prefixes) to wait for when wait: true; stays asleep until all listed members have posted (or stopped).',
+      },
+      replaceKilled: {
+        type: 'boolean',
+        description:
+          'Only for action:"add": when name collides with a previously killed (tombstoned) member, archive the killed record under <name>@killed-<ts> and register the fresh member under <name>.',
       },
     },
     output: {
@@ -6122,7 +6433,9 @@ function registerHostEventListeners(ctx, controller) {
       const resolved = controller.stores.resolveSession(sessionId);
       if (!resolved) return;
 
-      if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') {
+      if (event.type === 'turn/start') {
+        controller._clearTurnErrorCounted(sessionId);
+      } else if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') {
         resolved.store.updateMemberRuntimeState(sessionId, {
           state: 'working',
           activity: redactActivityText(formatToolActivity(event.data)),
@@ -6137,11 +6450,22 @@ function registerHostEventListeners(ctx, controller) {
           reason?.kind === 'error' || reason?.error
             ? extractErrorMessage(reason.error || reason.message || reason)
             : undefined;
-        // Never park before judging: an error is recorded as an error first.
-        resolved.store.updateMemberRuntimeState(sessionId, {
-          activity: '',
-          ...(errText !== undefined ? { lastError: redactErrorText(errText) } : {}),
-        });
+        // Never park before judging: an error is recorded as an error first (deduped per turn).
+        if (errText !== undefined) {
+          const countError = controller._markTurnErrorCounted(sessionId);
+          resolved.store.updateMemberRuntimeState(sessionId, {
+            activity: '',
+            lastError: redactErrorText(errText),
+            countError,
+          });
+        } else {
+          const isCancelled = reason?.kind === 'cancelled' || reason?.kind === 'aborted';
+          resolved.store.updateMemberRuntimeState(sessionId, {
+            activity: '',
+            ...(isCancelled ? {} : { lastError: '' }),
+          });
+        }
+        controller._clearTurnErrorCounted(sessionId);
         // `turn/end` alone NEVER means idle. Only park-and-replay when the real
         // live agent has no running turn and no queued inbox work, and when this
         // member is not mid wake-delivery.
@@ -6225,7 +6549,11 @@ function registerHostEventListeners(ctx, controller) {
             const failure = payload?.failure ?? payload?.error;
             const errMsg = extractFailureMessage(failure);
             if (errMsg) {
-              resolved.store.updateMemberRuntimeState(sessionId, { lastError: redactErrorText(errMsg) });
+              const countError = controller._markTurnErrorCounted(sessionId);
+              resolved.store.updateMemberRuntimeState(sessionId, {
+                lastError: redactErrorText(errMsg),
+                countError,
+              });
             }
           }
         }
@@ -6586,8 +6914,16 @@ module.exports = {
   MCP_STDIO_ENTRY,
   AGY_PROGRESS_THROTTLE_MS,
   AGY_AUTO_ARCHIVE_TAG,
+  LONG_POST_WARN_THRESHOLD,
   isAgySilentNoopOutput,
+  isAgyTransitionalAutoArchiveOutput,
   isAutoArchivedMessage,
+  isAgyQuotaExhaustedError,
+  buildPostMessageReceiptNotes,
+  normalizeQuotaFallbackModels,
+  resolveQuotaFallbackSpec,
+  normalizeWorkerDoneTag,
+  stripDoorbellsToBareNames,
   AGY_EMPTY_TURN_MESSAGE,
   AGY_RESUME_RESET_NOTICE,
   formatAgyEmptyTurnError,

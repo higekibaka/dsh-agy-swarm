@@ -24,6 +24,8 @@ import { PassThrough } from 'node:stream';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const diskAttachment = (value) => value.startsWith('~' + path.sep)
+  ? path.join(os.homedir(), value.slice(2)) : value;
 
 const swarm = require('../index.js');
 const clientMod = require('../client.js');
@@ -529,13 +531,30 @@ test('3. 能力边界（禁 fork/share/monitor/原生 agy_mode）与父会话权
     await waitFor(() => agyAcp.turnCalls.length >= 3);
     assert.equal(agyAcp.turnCalls[2].mode, 'accept-edits', 'workspace-write 下必须将 auto 实时夹逼为 accept-edits');
     assert.equal(agyAcp.turnCalls[2].accessMode, 'workspace-write');
+    assert.match(agyAcp.turnCalls[2].prompt, /本轮模式：`accept-edits`.*收紧.*保存上限 `auto`/);
 
     await waitFor(() => store.getMember('builder-auto').state !== 'working');
+    assert.equal(store.getMember('builder-auto').agyMode, 'auto', 'workspace-write 不应改写保存上限');
     h.state.sandboxMode = 'read-only';
     await h.controller.executePostMessageTool({ text: '@builder-auto 再检查一下' }, h.execCoord);
     await waitFor(() => agyAcp.turnCalls.length >= 4);
     assert.equal(agyAcp.turnCalls[3].mode, 'plan', '父会话收紧为 read-only 后，后续轮次必须实时夹逼到 plan');
     assert.equal(agyAcp.turnCalls[3].accessMode, 'read-only');
+    assert.match(agyAcp.turnCalls[3].prompt, /本轮模式：`plan`.*收紧.*保存上限 `auto`/);
+    assert.match(agyAcp.turnCalls[3].prompt, /本轮 `plan` 只读边界.*不写盘/);
+    await waitFor(() => store.getMember('builder-auto').state !== 'working');
+    assert.equal(store.getMember('builder-auto').agyMode, 'auto', 'read-only 不应改写保存上限');
+    assert.equal(store.getMember('builder-auto').agyAccessMode, 'danger-full-access', '夹逼不得覆盖持久化 agyAccessMode');
+    assert.equal(store.getMember('builder-auto').agyFullAccess, true, '夹逼不得覆盖持久化 agyFullAccess');
+
+    // 父会话重新放宽回 danger-full-access：下一轮恢复原保存上限 auto，提示词同步回到非收紧态
+    h.state.sandboxMode = 'danger-full-access';
+    await h.controller.executePostMessageTool({ text: '@builder-auto 权限放宽后继续' }, h.execCoord);
+    await waitFor(() => agyAcp.turnCalls.length >= 5);
+    assert.equal(agyAcp.turnCalls[4].mode, 'auto', '父会话恢复 danger-full-access 后下轮应恢复原保存上限 auto');
+    assert.equal(agyAcp.turnCalls[4].accessMode, 'full-access');
+    assert.match(agyAcp.turnCalls[4].prompt, /本轮模式：`auto`；/);
+    assert.doesNotMatch(agyAcp.turnCalls[4].prompt, /临时收紧/);
   } finally {
     await h.cleanup();
   }
@@ -2435,7 +2454,7 @@ test('15. Bug 2：makeSwarmBridgeServerName、createSwarmBridgeToolMatcher 与�
     isInitial: true,
     mcpServerName: nameA1,
   });
-  assert.ok(customInitEnv.includes(nameA1));
+  assert.match(customInitEnv, /其余外部 MCP 以宿主开放范围与当前模式为准.*`readOnlyMcpTools` 精确名单并参数合规/);
   assert.ok(customInitEnv.includes(`mcp_${nameA1}_read_board`));
   assert.ok(customInitEnv.includes(`mcp_${nameA1}_post_message`));
   const customNextEnv = prompts.buildAgyWorkerPromptEnvelope({
@@ -2444,7 +2463,45 @@ test('15. Bug 2：makeSwarmBridgeServerName、createSwarmBridgeToolMatcher 与�
     isInitial: false,
     mcpServerName: nameA1,
   });
-  assert.ok(customNextEnv.includes(nameA1));
+  for (const env of [customInitEnv, customNextEnv]) {
+    assert.ok(env.includes(nameA1));
+    assert.match(env, /严禁(?:调用)? `?invoke_subagent`?/);
+    assert.ok(env.includes('`[noop]` 静默休眠'));
+    assert.doesNotMatch(env, /其他外部 MCP 工具一律会被拒绝/);
+    assert.doesNotMatch(env, /其它外部 MCP 工具（包括其他成员的桥服务或全局知识库 MCP）在后台/);
+    assert.doesNotMatch(env, /自动归档并 `@` 回触发者/);
+  }
+
+  // 临时收紧必须同时改变模式标签与权限正文，不能回写成员配置。
+  const autoMember = { name: 'w1', agyMode: 'auto' };
+  for (const isInitial of [true, false]) {
+    const env = prompts.buildAgyWorkerPromptEnvelope({
+      member: autoMember,
+      effectiveMode: 'plan',
+      isInitial,
+      body: 'check',
+      mcpServerName: nameA1,
+    });
+    assert.match(env, /模式：`plan`.*收紧.*保存上限 `auto`/);
+    assert.match(env, isInitial ? /只读与后台权限边界（`plan` 模式）.*不写任何文件/ : /本轮 `plan` 只读边界.*不写盘/);
+    assert.doesNotMatch(env, /可写与后台权限边界|本轮 `auto` 后台无交互边界/);
+    assert.deepEqual(autoMember, { name: 'w1', agyMode: 'auto' });
+  }
+  const defaultInitEnv = prompts.buildAgyWorkerPromptEnvelope({
+    member: { name: 'w1', agyMode: 'default' },
+    body: 'check default',
+    isInitial: true,
+    mcpServerName: nameA1,
+  });
+  assert.match(defaultInitEnv, /受限后台权限边界（`default` 模式）/);
+  assert.doesNotMatch(defaultInitEnv, /可写与后台权限边界/);
+  const defaultNextEnv = prompts.buildAgyWorkerPromptEnvelope({
+    member: { name: 'w1', agyMode: 'default' },
+    body: 'next default',
+    isInitial: false,
+    mcpServerName: nameA1,
+  });
+  assert.match(defaultNextEnv, /本轮 `default` 受限边界/);
 
   // (D) 端到端并发双 ACP 成员：各自签发互不冲突的唯一服务名且白名单严格互不放行
   const capturedTurns = new Map();
@@ -2566,7 +2623,7 @@ test('16. 显式 [noop] 静默休眠与 [自动归档] 乒乓断环回归', asyn
     await hNoop.cleanup();
   }
 
-  // (C) 端到端 2：双 ACP 成员自动归档乒乓断环（peer-a 漏调 post_message -> 归档唤醒 peer-b -> peer-b 也漏调 -> 静默归档且彻底停环）
+  // (C) 端到端 2：自动归档零同伴唤醒（peer-b 漏调 post_message 绝不补 @peer-a、剥离 @peer 为裸名、过渡语句不唤醒 @coordinator）
   const turnCounts = { 'peer-a': 0, 'peer-b': 0 };
   const agyPingPong = new ContractAgyAcpStub({
     turnHandler: async (opts) => {
@@ -2594,12 +2651,15 @@ test('16. 显式 [noop] 静默休眠与 [自动归档] 乒乓断环回归', asyn
           turnUsageSummary: null,
         };
       }
-      // 其余轮次故意漏调 post_message 并输出带/不带 @ 的纯文本，验证乒乓在 1 跳内终止
+      // peer-b 漏调 post_message 并输出含 @peer-a 的过渡语句/业务语句，验证绝不唤醒 peer-a
       return {
         ok: true,
         status: 'completed',
         acpSessionId: who === 'peer-a' ? 'acp-pa' : 'acp-pb',
-        text: who === 'peer-b' ? '无需操作，继续休眠' : '收到 @peer-b，我也继续休眠',
+        text:
+          who === 'peer-b' && turnCounts[who] === 1
+            ? '无需操作，继续休眠'
+            : '收到 @peer-a，模块核验完成且 @all 无需改动',
         thinking: '',
         stopReason: 'end_turn',
         deniedActions: [],
@@ -2617,30 +2677,41 @@ test('16. 显式 [noop] 静默休眠与 [自动归档] 乒乓断环回归', asyn
     const store = hLoop.controller.stores.getOrLoadStore(hLoop.coordAgent.id);
     await waitFor(() => turnCounts['peer-b'] === 1 && store.getMember('peer-b')?.state === 'waiting');
 
-    // 拉起 peer-a：发真实帖 @peer-b -> peer-b 漏调 post_message 归档（补 @peer-a 并唤醒 peer-a）
-    // -> peer-a 仅被自动归档帖触发且也漏调 post_message -> 静默归档、不补 @peer-b、不唤醒 peer-b！
+    // peer-b 首轮过渡输出 "无需操作，继续休眠" -> 静默归档，不补 @coordinator，persisted mentions=[]
+    const transitionalArchive = store.messages.find(
+      (m) => m.agent === 'peer-b' && m.text.includes(swarm.AGY_AUTO_ARCHIVE_TAG)
+    );
+    assert.ok(transitionalArchive);
+    assert.deepEqual(transitionalArchive.mentions, [], '过渡待命自动归档不得唤醒任何成员');
+    assert.equal(transitionalArchive.broadcast, false);
+
+    // 拉起 peer-a：发真实帖 @peer-b -> peer-b 漏调 post_message 返回含 @peer-a @all 的实质结论
+    // -> 首次自动归档必须剥离 @peer-a 与 @all 为裸名，绝不唤醒 peer-a，至多提及 @coordinator！
     await hLoop.controller.executeSwarmTool(
       { action: 'add', name: 'peer-a', brief: '开始', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
       hLoop.execCoord
     );
     await waitFor(
       () =>
-        turnCounts['peer-a'] >= 2 &&
+        turnCounts['peer-b'] >= 2 &&
         store.getMember('peer-a')?.state === 'waiting' &&
         store.getMember('peer-b')?.state === 'waiting'
     );
-    // 稍等片刻确认不会继续乒乓
     await new Promise((r) => setTimeout(r, 80));
-    assert.equal(turnCounts['peer-a'], 2, 'peer-a 最多只被 peer-b 的首次归档唤醒一次');
-    assert.equal(turnCounts['peer-b'], 2, 'peer-a 的二次自动归档绝不得再唤醒 peer-b 形成死循环');
+    assert.equal(turnCounts['peer-a'], 1, 'peer-b 的首次自动归档绝不得唤醒同伴 peer-a');
+    assert.equal(turnCounts['peer-b'], 2);
 
     const msgs = store.readBoard({ since: 0 }).messages;
-    const lastPeerAArchive = [...msgs].reverse().find((m) => m.agent === 'peer-a' && m.text.includes(swarm.AGY_AUTO_ARCHIVE_TAG));
-    assert.ok(lastPeerAArchive, 'peer-a 的二次纯文本仍应作为静默审计记录留档');
-    assert.ok(
-      lastPeerAArchive.text.startsWith(swarm.AGY_AUTO_ARCHIVE_TAG),
-      '断环静默归档不得自动在开头补 @peer-b'
-    );
+    const substantiveArchive = [...msgs]
+      .reverse()
+      .find((m) => m.agent === 'peer-b' && m.text.includes('模块核验完成'));
+    assert.ok(substantiveArchive);
+    assert.ok(!substantiveArchive.text.includes('@peer-a'), '正文 @peer-a 必须剥为裸名');
+    assert.ok(!substantiveArchive.text.includes('@all'), '正文 @all 必须剥为裸名');
+    assert.ok(substantiveArchive.text.includes('peer-a'), '裸名应保留可读');
+    assert.deepEqual(substantiveArchive.mentions, ['coordinator'], '实质性首次自动归档至多提及 coordinator');
+    assert.equal(substantiveArchive.broadcast, false);
+    assert.deepEqual(substantiveArchive.channelMentions, []);
   } finally {
     await hLoop.cleanup();
   }
@@ -2978,6 +3049,10 @@ test('17. ACP 主会话协调员：免 /swarm 直接混派原生+ACP Worker、/s
     });
     assert.ok(extSlash.promptPreamble.includes('<swarm_acp_coordinator>'));
     assert.ok(extSlash.promptPreamble.includes(coordSrvName));
+    // buildAgyCoordinatorPreamble 的 /swarm 分支须明确派单、终端代跑和停机核验职责。
+    assert.match(extSlash.promptPreamble, /派单 brief 须自包含.*绝对路径.*可写范围.*验收与验证负责人/);
+    assert.match(extSlash.promptPreamble, /不默认承担终端测试.*交具备终端能力的原生成员或协调员兼任/);
+    assert.match(extSlash.promptPreamble, /`status`.*先查 `members\[\]\.state`.*`last_error`.*`last_post_seq`/);
     assert.equal(controller.pendingCommandInjections.has(queuedUserMsg.id), false, '消费后必须清除待注入标记');
     extSlash.dispose();
   } finally {
@@ -3505,5 +3580,432 @@ test('19. /plan 与 read-only 防借刀派生写权限原生/ACP Worker，以及
   } finally {
     await controller.dispose();
     fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 20. 0.4.0 自动归档 suppressWake 落盘门铃清零、桥 [done]/长帖与替换墓碑   */
+/* ------------------------------------------------------------------ */
+
+test('20. suppressWake 清零 board.jsonl 持久化 mentions/broadcast/channelMentions，活跃同伴 idle/prepareWait 零误唤醒；桥 [done]->[READY]、长帖告警与 ACP replaceKilled', async () => {
+  let peerBWakeCount = 0;
+  const agy = new ContractAgyAcpStub({
+    turnHandler: async (opts) => {
+      if (opts.workerKey.startsWith('peer-b-')) peerBWakeCount += 1;
+      if (opts.workerKey.startsWith('peer-a-')) {
+        const authFile = opts.mcpServers[0].env.find((e) => e.name === 'DSH_SWARM_BRIDGE_AUTH_FILE').value;
+        const auth = JSON.parse(fs.readFileSync(authFile, 'utf8'));
+        // 通过桥发 Worker [done] 与超长帖，验证回执改写与告警
+        const rDone = await httpPostJson({
+          url: auth.url,
+          token: auth.token,
+          body: { tool: 'post_message', arguments: { text: '@coordinator\n[done] 桥接完成' } },
+        });
+        assert.equal(rDone.status, 200);
+        assert.equal(rDone.json.result.rewritten_done_to_ready, true);
+        assert.ok(rDone.json.result.warning.includes('[READY]'));
+
+        const rLong = await httpPostJson({
+          url: auth.url,
+          token: auth.token,
+          body: { tool: 'post_message', arguments: { text: '@coordinator ' + 'x'.repeat(4600) } },
+        });
+        assert.equal(rLong.status, 200);
+        assert.ok(rLong.json.result.warning.includes('.tmp/<task>/CONTRACT.md'));
+        return {
+          ok: true,
+          status: 'completed',
+          acpSessionId: 'acp-pa-20',
+          text: '',
+          thinking: '',
+          stopReason: 'end_turn',
+          deniedActions: [],
+          toolCount: 2,
+          turnUsageSummary: null,
+        };
+      }
+      return {
+        ok: true,
+        status: 'completed',
+        acpSessionId: 'acp-pb-20',
+        text: '[noop]',
+        thinking: '',
+        stopReason: 'end_turn',
+        deniedActions: [],
+        toolCount: 0,
+        turnUsageSummary: null,
+      };
+    },
+  });
+  const h = createSwarmHarness({ agyAcp: agy });
+  try {
+    await h.controller.executeSwarmTool(
+      { action: 'add', name: 'peer-a', brief: 'bridge check', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      h.execCoord
+    );
+    await h.controller.executeSwarmTool(
+      { action: 'add', name: 'peer-b', brief: 'idle check', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      h.execCoord
+    );
+    const store = h.controller.stores.getOrLoadStore(h.coordAgent.id);
+    await waitFor(
+      () => store.getMember('peer-a')?.state === 'waiting' && store.getMember('peer-b')?.state === 'waiting'
+    );
+    assert.equal(store.state.done, false);
+    assert.ok(store.messages.some((m) => m.agent === 'peer-a' && m.text === '@coordinator\n[READY] 桥接完成'));
+
+    // 创建专题频道并让 peer-b 订阅，验证 suppressWake: true 清除 @peer-b / @all / @#dev / @coordinator
+    store.manageChannel('coordinator', { channelAction: 'create', channel: 'dev', topic: 'dev' });
+    store.manageChannel('coordinator', { channelAction: 'subscribe', channel: 'dev', member: 'peer-b' });
+    const peerB = store.getMember('peer-b');
+    const cursorBefore = store.state.head;
+    peerB.lastReadSeq = cursorBefore;
+    peerB.state = 'working';
+    store._persistState();
+
+    const outcome = h.controller._autoArchiveAgyOutput(
+      store,
+      store.getMember('peer-a'),
+      '收到 @peer-b @coordinator @all @#dev，附代码 `@peer-b` 原样保留',
+      'peer-b',
+      { suppressWake: true }
+    );
+    assert.deepEqual(outcome.message.mentions, [], 'suppressWake 落盘 mentions 必须为空数组');
+    assert.equal(outcome.message.broadcast, false, 'suppressWake 落盘 broadcast 必须为 false');
+    assert.deepEqual(outcome.message.channelMentions, [], 'suppressWake 落盘 channelMentions 必须为空数组');
+    assert.ok(!outcome.message.text.replace(/`[^`]+`/g, '').includes('@peer-b'));
+    assert.ok(outcome.message.text.includes('`@peer-b`'), '行内代码中的 @ 应保持原样');
+    assert.equal(store.getMember('peer-b').pendingWakeup, false, '活跃同伴不得被标 pendingWakeup');
+
+    // 验证 board.jsonl 持久化行本身 mentions/broadcast/channelMentions 均为零
+    const persistedLines = fs
+      .readFileSync(store.boardFile, 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line));
+    const persistedLast = persistedLines[persistedLines.length - 1];
+    assert.equal(persistedLast.seq, outcome.message.seq);
+    assert.deepEqual(persistedLast.mentions, []);
+    assert.equal(persistedLast.broadcast, false);
+    assert.deepEqual(persistedLast.channelMentions, []);
+
+    // peer-b 转 idle 与调用 prepareWait 都绝不可被该静默归档帖唤醒
+    const wakesBeforeIdle = peerBWakeCount;
+    h.controller.handleMemberIdle(peerB.sessionId);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(peerBWakeCount, wakesBeforeIdle, 'handleMemberIdle 不得因静默归档帖唤醒同伴');
+    const waitRes = store.prepareWait('peer-b', { since: cursorBefore, mentionsOnly: true });
+    assert.equal(waitRes.action, 'park', 'prepareWait 不得被静默归档帖即时唤醒');
+
+    // ACP 成员 kill 后使用 replaceKilled: true 归档旧记录并复用原名
+    const oldPeerASession = store.getMember('peer-a').sessionId;
+    await h.controller.executeSwarmTool({ action: 'kill', name: 'peer-a' }, h.execCoord);
+    const reAdded = await h.controller.executeSwarmTool(
+      {
+        action: 'add',
+        name: 'peer-a',
+        brief: 'respawned',
+        model: 'agy-acp/stub-alpha-high',
+        agy_mode: 'plan',
+        replaceKilled: true,
+      },
+      h.execCoord
+    );
+    assert.equal(reAdded.added[0].name, 'peer-a');
+    assert.notEqual(reAdded.added[0].sessionId, oldPeerASession);
+    const archivedA = store.state.members.find((m) => m.sessionId === oldPeerASession);
+    assert.ok(archivedA && archivedA.killed && /^peer-a@killed-\d+/.test(archivedA.name));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 21. quotaFallbackModels 配额耗尽/429 自动降级与单次重试边界             */
+/* ------------------------------------------------------------------ */
+
+test('21. quotaFallbackModels：外部 ACP 成员命中配额耗尽/429 时原地热切重试一次并落盘公告；二次失败止损且遵守黑白名单', async () => {
+  // 纯函数判定：429/RESOURCE_EXHAUSTED/quota/配额耗尽 -> true；取消/普通网络错误 -> false
+  assert.equal(swarm.isAgyQuotaExhaustedError({ status: 429, message: 'Too Many Requests' }, null), true);
+  assert.equal(swarm.isAgyQuotaExhaustedError(null, { status: 'failed', error: 'RESOURCE_EXHAUSTED: quota exhausted' }), true);
+  assert.equal(swarm.isAgyQuotaExhaustedError(new Error('配额耗尽，请稍后重试'), null), true);
+  assert.equal(swarm.isAgyQuotaExhaustedError(new Error('ECONNRESET'), null), false);
+  assert.equal(swarm.isAgyQuotaExhaustedError({ name: 'AbortError', message: '429' }, null), false);
+  assert.equal(swarm.isAgyQuotaExhaustedError(null, { status: 'cancelled', error: '429' }), false);
+
+  // 场景 A：首轮命中 429 -> 自动切换 stub-alpha-high -> stub-gamma-medium，重试一次成功并留 1 行 [配额自动降级] 公告
+  const seenModelsA = [];
+  const agyA = new ContractAgyAcpStub({
+    turnHandler: async (opts) => {
+      seenModelsA.push(opts.modelId);
+      if (seenModelsA.length === 1) {
+        return {
+          ok: false,
+          status: 'failed',
+          acpSessionId: 'acp-q-1',
+          text: '',
+          thinking: '',
+          stopReason: 'error',
+          deniedActions: [],
+          toolCount: 0,
+          turnUsageSummary: null,
+          error: 'HTTP 429 RESOURCE_EXHAUSTED: model quota exhausted',
+        };
+      }
+      const authFile = opts.mcpServers[0].env.find((e) => e.name === 'DSH_SWARM_BRIDGE_AUTH_FILE').value;
+      const auth = JSON.parse(fs.readFileSync(authFile, 'utf8'));
+      await httpPostJson({
+        url: auth.url,
+        token: auth.token,
+        body: { tool: 'post_message', arguments: { text: '@coordinator [READY] 降级模型完成审查' } },
+      });
+      return {
+        ok: true,
+        status: 'completed',
+        acpSessionId: 'acp-q-1',
+        text: '',
+        thinking: '',
+        stopReason: 'end_turn',
+        deniedActions: [],
+        toolCount: 1,
+        turnUsageSummary: null,
+      };
+    },
+  });
+  const hA = createSwarmHarness({
+    agyAcp: agyA,
+    config: {
+      quotaFallbackModels: {
+        'agy-acp/stub-alpha-high': 'agy-acp/stub-gamma-medium',
+      },
+    },
+  });
+  try {
+    await hA.controller.executeSwarmTool(
+      { action: 'add', name: 'judge', brief: '审代码', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      hA.execCoord
+    );
+    const store = hA.controller.stores.getOrLoadStore(hA.coordAgent.id);
+    await waitFor(() => store.getMember('judge')?.state === 'waiting');
+    assert.deepEqual(seenModelsA, ['stub-alpha-high', 'stub-gamma-medium']);
+    assert.equal(store.getMember('judge').model, 'stub-gamma-medium');
+    assert.equal(store.getMember('judge').modelDisplay, 'agy-acp/stub-gamma-medium');
+    const notice = store.messages.find((m) => m.text.startsWith('[配额自动降级]'));
+    assert.ok(notice, '留言板必须留下 1 行 [配额自动降级] 系统记录');
+    assert.deepEqual(notice.mentions, [], '配额降级系统记录不得误唤醒其他成员');
+    assert.ok(store.messages.some((m) => m.agent === 'judge' && m.text.includes('降级模型完成审查')));
+  } finally {
+    await hA.cleanup();
+  }
+
+  // 场景 B：重试再次 429 -> 最多重试一次，止损落 stopped（绝不死循环）
+  const seenModelsB = [];
+  const agyB = new ContractAgyAcpStub({
+    turnHandler: async (opts) => {
+      seenModelsB.push(opts.modelId);
+      throw new Error('HTTP 429 too many requests');
+    },
+  });
+  const hB = createSwarmHarness({
+    agyAcp: agyB,
+    config: {
+      quotaFallbackModels: {
+        'agy-acp/stub-alpha-high': 'agy-acp/stub-gamma-medium',
+        'agy-acp/stub-gamma-medium': 'agy-acp/stub-alpha-high',
+      },
+    },
+  });
+  try {
+    await hB.controller.executeSwarmTool(
+      { action: 'add', name: 'judge-b', brief: '审代码', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      hB.execCoord
+    );
+    const store = hB.controller.stores.getOrLoadStore(hB.coordAgent.id);
+    await waitFor(() => store.getMember('judge-b')?.state === 'stopped');
+    assert.deepEqual(seenModelsB, ['stub-alpha-high', 'stub-gamma-medium'], '单轮最多自动降级重试 1 次');
+    assert.match(store.getMember('judge-b').lastError, /429/);
+  } finally {
+    await hB.cleanup();
+  }
+
+  // 场景 C：降级目标在 blockedModels 黑名单中 -> 严禁绕过权限策略，不切换不重试
+  const seenModelsC = [];
+  const agyC = new ContractAgyAcpStub({
+    turnHandler: async (opts) => {
+      seenModelsC.push(opts.modelId);
+      throw new Error('429 RESOURCE_EXHAUSTED');
+    },
+  });
+  const hC = createSwarmHarness({
+    agyAcp: agyC,
+    config: {
+      blockedModels: ['agy-acp/stub-gamma-medium'],
+      quotaFallbackModels: {
+        'agy-acp/stub-alpha-high': 'agy-acp/stub-gamma-medium',
+      },
+    },
+  });
+  try {
+    await hC.controller.executeSwarmTool(
+      { action: 'add', name: 'judge-c', brief: '审代码', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      hC.execCoord
+    );
+    const store = hC.controller.stores.getOrLoadStore(hC.coordAgent.id);
+    await waitFor(() => store.getMember('judge-c')?.state === 'stopped');
+    assert.deepEqual(seenModelsC, ['stub-alpha-high'], '黑名单目标绝不得被自动降级绕过');
+    assert.equal(store.getMember('judge-c').model, 'stub-alpha-high');
+  } finally {
+    await hC.cleanup();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 22. 外部 ACP 桥超长帖自动落盘 attachments/seq-<n>.md 与尾部门铃保留     */
+/* ------------------------------------------------------------------ */
+
+test('22. ACP 桥 _bridgePostMessage 超长帖自动落盘返回 offloaded/attachment_path/original_length 且保留尾部 @ 唤醒', async () => {
+  let bridgeReceipt = null;
+  let peerBWoken = false;
+  const agy = new ContractAgyAcpStub({
+    turnHandler: async (opts) => {
+      if (opts.workerKey.startsWith('acp-b-')) {
+        peerBWoken = true;
+        return {
+          ok: true,
+          status: 'completed',
+          acpSessionId: 'acp-b-22',
+          text: '[noop]',
+          thinking: '',
+          stopReason: 'end_turn',
+          deniedActions: [],
+          toolCount: 0,
+          turnUsageSummary: null,
+        };
+      }
+      if (opts.workerKey.startsWith('acp-a-')) {
+        const authFile = opts.mcpServers[0].env.find((e) => e.name === 'DSH_SWARM_BRIDGE_AUTH_FILE').value;
+        const auth = JSON.parse(fs.readFileSync(authFile, 'utf8'));
+        const huge = '```md\n' + '长报告正文段落。'.repeat(1600) + '\n```\n请 @acp-b 复核尾部内容';
+        assert.ok(huge.length > 12000);
+        const resp = await httpPostJson({
+          url: auth.url,
+          token: auth.token,
+          body: { tool: 'post_message', arguments: { text: huge } },
+        });
+        assert.equal(resp.status, 200);
+        bridgeReceipt = resp.json.result;
+        return {
+          ok: true,
+          status: 'completed',
+          acpSessionId: 'acp-a-22',
+          text: '',
+          thinking: '',
+          stopReason: 'end_turn',
+          deniedActions: [],
+          toolCount: 1,
+          turnUsageSummary: null,
+        };
+      }
+      return {
+        ok: true,
+        status: 'completed',
+        acpSessionId: 'acp-other-22',
+        text: '[noop]',
+        thinking: '',
+        stopReason: 'end_turn',
+        deniedActions: [],
+        toolCount: 0,
+        turnUsageSummary: null,
+      };
+    },
+  });
+  const h = createSwarmHarness({ agyAcp: agy });
+  try {
+    await h.controller.executeSwarmTool(
+      { action: 'add', name: 'acp-b', brief: '待命复核', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      h.execCoord
+    );
+    const store = h.controller.stores.getOrLoadStore(h.coordAgent.id);
+    await waitFor(() => store.getMember('acp-b')?.state === 'waiting');
+    peerBWoken = false;
+
+    await h.controller.executeSwarmTool(
+      { action: 'add', name: 'acp-a', brief: '产出超长报告', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      h.execCoord
+    );
+    await waitFor(() => bridgeReceipt !== null && peerBWoken === true, 3000);
+
+    assert.equal(bridgeReceipt.offloaded, true);
+    assert.ok(bridgeReceipt.original_length > 12000);
+    assert.ok(
+      typeof bridgeReceipt.attachment_path === 'string' &&
+        fs.existsSync(diskAttachment(bridgeReceipt.attachment_path))
+    );
+    assert.ok(bridgeReceipt.warning.includes('已自动落盘'));
+    assert.ok(!bridgeReceipt.warning.includes('.tmp/<task>/CONTRACT.md'));
+    assert.ok(bridgeReceipt.woken.includes('acp-b'));
+    const fullDisk = fs.readFileSync(diskAttachment(bridgeReceipt.attachment_path), 'utf8');
+    assert.ok(fullDisk.includes('请 @acp-b 复核尾部内容'));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 23. 外部 ACP 成员连续 3 轮执行失败 error_streak 累进至 3 + [noop] 归零 */
+/* ------------------------------------------------------------------ */
+
+test('23. ACP 成员连续 3 轮执行失败真实累进 error_streak 至 3（开跑不早清），[noop] 无错静默结轮后成员与顶层双双归零', async () => {
+  let attempt = 0;
+  const agy = new ContractAgyAcpStub({
+    turnHandler: async () => {
+      attempt += 1;
+      if (attempt <= 3) {
+        throw new Error('upstream 503 service unavailable');
+      }
+      return {
+        ok: true,
+        status: 'completed',
+        acpSessionId: 'acp-flaky-23',
+        text: '[noop]',
+        thinking: '',
+        stopReason: 'end_turn',
+        deniedActions: [],
+        toolCount: 0,
+        turnUsageSummary: null,
+      };
+    },
+  });
+  const h = createSwarmHarness({ agyAcp: agy });
+  try {
+    await h.controller.executeSwarmTool(
+      { action: 'add', name: 'acp-flaky', brief: '执行任务', model: 'agy-acp/stub-alpha-high', agy_mode: 'plan' },
+      h.execCoord
+    );
+    const store = h.controller.stores.getOrLoadStore(h.coordAgent.id);
+
+    // 第 1 轮失败 -> error_streak = 1
+    await waitFor(() => attempt === 1 && store.getMember('acp-flaky')?.state === 'stopped');
+    let st = store.readBoard('coordinator', { status: true });
+    assert.equal(st.error_streak, 1);
+    assert.equal(st.members.find((m) => m.name === 'acp-flaky').error_streak, 1);
+
+    // 第 2、3 轮经 post_message 再次唤醒并连续失败 -> 真实累进至 2、3（绝不被开跑入口提前清零）
+    for (const expected of [2, 3]) {
+      await h.controller.executePostMessageTool({ text: `@acp-flaky 再次尝试 #${expected}` }, h.execCoord);
+      await waitFor(() => attempt === expected && store.getMember('acp-flaky')?.state === 'stopped');
+      st = store.readBoard('coordinator', { status: true });
+      assert.equal(st.members.find((m) => m.name === 'acp-flaky').error_streak, expected);
+      assert.equal(st.error_streak, expected);
+    }
+
+    // 第 4 轮以 [noop] 无错静默结轮（未发帖）-> 成员与顶层 error_streak 均归零（P0-1）
+    await h.controller.executePostMessageTool({ text: '@acp-flaky 最终核验' }, h.execCoord);
+    await waitFor(() => attempt === 4 && store.getMember('acp-flaky')?.state === 'waiting');
+    st = store.readBoard('coordinator', { status: true });
+    assert.equal(st.members.find((m) => m.name === 'acp-flaky').error_streak, undefined);
+    assert.equal(st.error_streak, 0, 'ACP 成员 [noop] 恢复后顶层 error_streak 必须归零');
+  } finally {
+    await h.cleanup();
   }
 });

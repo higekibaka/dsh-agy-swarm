@@ -23,7 +23,7 @@ const process = require('node:process');
 const { Buffer } = require('node:buffer');
 
 const SERVER_NAME = 'dsh_swarm_bridge';
-const SERVER_VERSION = '0.4.0';
+const SERVER_VERSION = '0.5.0';
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 const HTTP_TIMEOUT_MS = 60 * 1000;
@@ -135,6 +135,11 @@ const COORDINATOR_TOOL_DEFINITIONS = Object.freeze([
           type: 'array',
           items: { type: 'string' },
           description: 'Optional member names (or group prefixes) to wait for before waking coordinator.',
+        },
+        replaceKilled: {
+          type: 'boolean',
+          description:
+            'Only for action:"add": archive a previously killed member record under <name>@killed-<ts> so a fresh worker can reuse <name>.',
         },
       },
       required: ['action'],

@@ -308,15 +308,25 @@ function normalizeMemberSnapshot(raw) {
 }
 
 function normalizeMessageSnapshot(raw) {
+  const text = coerceString(raw?.text, '');
+  const attachmentPath = coerceString(raw?.attachmentPath, '');
+  const offloaded = raw?.offloaded === true && attachmentPath.length > 0;
   return {
     seq: coerceNonNegInt(raw?.seq, 0),
     channel: coerceString(raw?.channel, 'main'),
     agent: coerceString(raw?.agent, ''),
-    text: coerceString(raw?.text, ''),
+    text,
     mentions: coerceStringArray(raw?.mentions),
     channelMentions: coerceStringArray(raw?.channelMentions),
     broadcast: Boolean(raw?.broadcast),
     time: coerceString(raw?.time, ''),
+    ...(offloaded
+      ? {
+          offloaded: true,
+          attachmentPath,
+          originalLength: coerceNonNegInt(raw?.originalLength, text.length),
+        }
+      : {}),
   };
 }
 

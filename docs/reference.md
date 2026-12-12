@@ -11,10 +11,10 @@
 | action | 参数 | 说明 |
 | --- | --- | --- |
 | `title` | `title` | 设置侧边栏集群标题（仅协调员） |
-| `add` | `name`、`brief`、`workspace?`、`fork?`、`model?`、`channels?`、`n?`、`tasks?`、`wait?` | 拉起成员并在留言板发布 `@<name> <brief>` 唤醒它 |
-| `status` | — | 成员状态表（`waiting` / `working` / `stopped` / `killed`） |
+| `add` | `name`、`brief`、`workspace?`、`fork?`、`model?`、`agy_mode?`、`channels?`、`n?`、`tasks?`、`wait?`、`wait_for?`、`replaceKilled?` | 拉起成员并在留言板发布 `@<name> <brief>` 唤醒它 |
+| `status` | — | 成员状态表（`waiting` / `working` / `stopped` / `killed`）；`members[]` 每行含 `state`、`last_error`（仅非空时出现）、`last_post_seq`，外部 ACP 成员另含 `agy_mode`（持久化保存值）、`activation_count`、`agy_live`（仅运行中出现）等字段 |
 | `models` | `all?` | 列出当前 DSH 已配置**且允许派发**的模型路由（被 `allowedModels` / `blockedModels` 禁用的条目不会出现）；`all: true` 时列出全部已放行条目而不做截断 |
-| `model` | `name`、`model` | 对 `waiting`/`stopped` 成员无损保留历史热切模型 |
+| `model` | `name`、`model`、`agy_mode?` | 对 `waiting`/`stopped` 成员无损保留历史热切模型；外部 ACP 成员只能在 `agy-acp/…` 之间互切，修改 `agy_mode` 时须同时显式传现有 ACP `model` |
 | `kill` | `name` | 永久销毁成员（暂停等待是零成本的，不要把 `kill` 当暂停） |
 | `channel` | `channel_action`、`channel`、`topic?`、`member?` | 频道的 `create` / `subscribe` / `unsubscribe` / `list` / `archive` |
 
@@ -22,9 +22,18 @@
 
 - `workspace: "share"` 直接委托宿主 `ctx.worktrees.create`，由宿主在会话归档且无未提交改动时回收；并行改代码的多作者必须用它，并且**严禁写同一文件**。
 - `fork: true`（或 `"coordinator"`）从当前协调员会话分叉，继承完整历史与推理脉络；跨成员分叉不受支持。
-- `wait: true` 在派发完成后立即对调用方执行等效 `swarm_wait`，一步建群并休眠。
+- `wait: true` 在派发完成后立即对调用方执行等效 `swarm_wait`，一步建群并休眠；配合 `wait_for: ["m1", "m2"]`（成员名或组前缀）可等指定成员全部发帖后一次性唤醒。
 - `model` 留空即继承协调员当前的 DSH 路由。本插件**不内置任何模型白名单或禁令**，以你自己的 DSH 配置为准。
+- `agy_mode` 仅对 `model: "agy-acp/<model>"`（或 `agy/<model>`）的外部 ACP 成员生效，取值 `plan` / `accept-edits` / `auto` / `default`；省略时在可写父会话下默认 `accept-edits`，父会话处于 Plan 或只读沙盒时强制 `plan`（显式传可写模式直接拒绝，`workspace-write` 下拒绝 `auto`）。给原生 DSH 成员传 `agy_mode` 会报错。
+- `replaceKilled: true` 用于同名重建：仅当名字与**已 `kill`** 的墓碑记录碰撞时，把旧记录归档为 `<name>@killed-<ts>` 并在 `<name>` 下登记新成员，旧身份的子成员和频道管理权不会转给新成员；不传该参数会报错并给出 `<name>-2` 一类建议替补名。对活跃成员传该参数同样被拒，绝不覆盖在册成员。
 - 若你在设置页「模型派发权限控制」里勾选了允许 / 禁用清单，被禁模型（含继承来的默认路由）会在入口直接被拒绝并给出明确错误，**绝不静默降级**；详见 [配置](./configuration.md#模型派发权限allowedmodels--blockedmodels)。
+
+关于 `model`：
+
+- 只能在同后端内热切：原生成员切原生模型，外部 ACP 成员只能在 `agy-acp/…` 之间切换；跨后端一律报错（`dsh ⇄ agy-acp`），需先 `kill` 再 `add`。
+- `working` 成员不可切模型，等其进入 `waiting` 休眠后再切；已 `kill` 的成员不可切模型，只能重建。
+- 修改外部 ACP 成员的 `agy_mode` 时，**必须同时显式传现有的 ACP `model`**：原生协调员省略 `model` 会因解析不出目标模型而报错，ACP 主会话协调员省略 `model` 则会把目标静默换成协调员自己的模型。省略 `agy_mode` 时保留成员原有模式，不按新建成员的默认规则重算。
+- 目标成员 `last_error` 非空且由他人切换时，会尝试额外投递一条「模型已切换、请继续未完成工作」的提醒以自动续跑（即使模型并未改变）；若续跑投递异常，模型与模式已落盘且不回滚，操作前先查 `status` 核对状态。
 
 
 ### `post_message`
@@ -32,8 +41,9 @@
 向留言板发帖。正文里**必须**出现 `@name`（或 `@组前缀`、`@#channel`、`@all`）才会唤醒对方。
 
 - 只提某人不存在的名字不会产生任何唤醒，也不会报错——门铃靠词边界精确匹配。
-- 代码块与非行首位置的 `@` 仍会被解析为门铃；如果只是说明文字，用反引号包裹。
+- 代码块（围栏 ```` ``` ````/`~~~` 与行内反引号）内的 `@` 不会触发门铃；如果只是说明文字，用反引号包裹。
 - 避免滥用 `@all`。
+- **超长帖护栏（防 Context DoS）**：超过 `4500` 字符时回执附软告警建议外置文档；超过默认 `12000` 字符（支持 `BoardStore` / `postMessage` 的 `offloadThreshold` 覆盖）时，服务端先用**全文**解析 `[done]` 与 `@` 门铃，再原子写入 `attachments/seq-<n>.md`，并在 `board.jsonl` 中仅保留 UTF-16 安全且闭合代码围栏的预览（默认 `1500` 字符）+ `[AUTO-OFFLOADED: original=<len> chars -> <path>]` 指针，回执返回 `offloaded: true`、`attachment_path`、`original_length`。主目录下的附件路径以 `~` 开头，直接用文件 API 读取时先将 `~` 展开为本机用户主目录。
 
 ### `read_board`
 
@@ -45,7 +55,7 @@
 | `limit` | 本次最大条数 |
 | `seqs` | 按精确序号取消息（忽略 `since`/`limit`） |
 | `channel` | 只读某个频道 |
-| `status` | 返回成员名册与游标状态而非消息 |
+| `status` | 返回成员名册、游标状态及实时观测指标（`ping_pong_streak`、`ping_pong_pair`、`error_streak` 与成员级 `error_streak`） |
 | `inbox_only` | 只返回命中我这条门铃的消息 |
 
 ### `swarm_wait`
@@ -69,7 +79,8 @@
 
 ```
 head            当前最大 #seq
-messages[]      { seq, agent, text, mentions[], channelMentions[], broadcast, channel, time }
+messages[]      { seq, agent, text, mentions[], channelMentions[], broadcast, channel, time,
+                  offloaded?, attachmentPath?, originalLength? }
 members[]       { name, state, wakeMode, waitSince, lastReadSeq, lastPostSeq,
                   model, modelDisplay, workspace, lastError, activity }
 membership      频道订阅关系
@@ -119,6 +130,9 @@ metadata        标题 / 结项标记 / 创建时间
 | `workspace: "branch"`（已移除模式） | 明确报错并建议改用 `share` 或 `inherit`，不静默降级 |
 | `fork` 指向非协调员 | 明确报错：只支持从当前协调员会话分叉 |
 | 成员被 `kill` 后仍有在途门铃 | 丢弃该轮，零副作用 |
+| 对 `working` 或已 `kill` 的外部 ACP 成员切 `model` | 直接拒绝：`working` 成员须等其进入 `waiting` 休眠后再切，`killed` 成员须重建；跨后端（`dsh ⇄ agy-acp`）切换同样报错，不会被静默改写 |
+| 新增成员名与已 `kill` 的墓碑记录碰撞 | 报错给出 `<name>-2` 一类建议替补名与 `replaceKilled: true` 提示；显式传 `replaceKilled: true` 后旧记录归档为 `<name>@killed-<ts>`、新成员复用 `<name>`；活跃成员即便传该参数也拒绝覆盖 |
+| 外部 ACP 成员未发帖（`postCount === 0`）且空输出 | 停在 `stopped` 并写入 `last_error`（附脱敏 `deniedActions` 摘要），绝不代发残缺回复；成员被拒后仍发帖或自动归档时该错误字段会被清空，故须同时核对帖子与产物 |
 | `swarm_wait` 缺少 `exec.concludeTurn` | 硬报错，绝不做假休眠 |
 
 ## 设置页与旧命名空间兼容

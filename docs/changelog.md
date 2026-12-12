@@ -1,5 +1,23 @@
 # 变更日志
 
+## [0.5.0] - 2026-12-12
+
+- 同名成员替补建议对超长数字后缀采用有界编号；复用已终止成员的名字不会继承其子成员与频道的管理权。
+- 长帖附件在用户主目录内时，面板、看板和工具回执统一以 `~` 代替主目录，磁盘读写和失败回滚仍使用实际路径。
+
+### 修复与协议护栏 · 自动归档零泄漏、Worker `[done]` 改写、墓碑名替换、配额降级与测试分流
+
+- **彻底堵住 `0.4.0` 自动归档门铃泄漏**：`src/board-store.js` 新增 `stripDoorbellsToBareNames` 与 `postMessage(..., { suppressDoorbells: true })`，`index.js` 重构 `_autoArchiveAgyOutput`：
+  - `suppressWake: true` 分支将正文内全部 `@` 门铃剥为裸名（保留代码围栏与行内代码），并强制以 `suppressDoorbells: true` 写盘（保证 `board.jsonl` 持久化 `mentions: []`、`broadcast: false`、`channelMentions: []`），杜绝活跃同伴在 `handleMemberIdle` / `prepareWait` 时被残留持久化门铃误唤醒；
+  - 首次自动归档分支不再自动补 `@${triggerAuthor}` 唤醒同伴 Worker，正文内 `@peer` / `@all` / `@#channel` 均剥为裸名；过渡/待命短语静默留档，仅实质性正文至多提及 `@coordinator`。
+- **服务端 Worker `[done]` 改写与长帖告警**：非 `coordinator` 成员调用 `post_message`（原生工具与 MCP 桥统一）以 `[done]` 开头（含前置 `@recipient` 与换行）时，落盘前自动改写为 `[READY]` 并在工具回执附加提示；正文超过 `4500` 字符时在回执附加单行告警，建议将长契约/报告外置至 `.tmp/<task>/CONTRACT.md`。
+- **已 `kill` 墓碑成员名 UX 与 `replaceKilled: true`**：`swarm{action:"add"}` 碰撞已 `kill` 成员名时，报错给出具体建议替补名（如 `<name>-2`）与 `replaceKilled: true` 提示；显式传入 `replaceKilled: true` 时自动将旧墓碑记录安全归档为 `<name>@killed-<ts>` 并允许新成员复用 `<name>`（活跃成员仍严格禁止覆盖）。
+- **可选 `quotaFallbackModels` 配额耗尽/429 自动降级**：`Config` 新增可选 `quotaFallbackModels`（开源默认 `{}`，零私人模型硬编码，支持 volatile 热更新）；当外部 ACP 成员单轮命中配额耗尽/429 错误且配置了合法（未触及黑白名单）的降级目标时，自动原地切换该成员模型、重试本轮一次，并在留言板落盘 1 行静默 `[配额自动降级]` 记录。
+- **拆分 `test:sandbox` 与 `test:spawn`**：`package.json` 新增 `npm run test:sandbox`（零 `child_process.spawn` 纯内存套件）与 `npm run test:spawn`（新增 `test/swarm-spawn.test.mjs` 真实 Stdio MCP 子进程联调），`npm test` 与 `npm run test:ci` 保持运行全量测试。
+- **超长帖自动落盘防 Context DoS（`attachments/seq-<n>.md`）**：保留 `4500` 字符软告警并在 `BoardStore` 新增可配置硬落盘阈值 `DEFAULT_AUTO_OFFLOAD_THRESHOLD = 12000` 与预览上限 `DEFAULT_OFFLOAD_PREVIEW_CHARS = 1500`；超限时先基于全文执行 `[done]` 改写与门铃解析（不丢尾部 `@` 且 `suppressDoorbells: true` 不二次引入门铃），再在写锁下原子写入 `attachments/seq-<n>.md` 并于 `_appendMessageRecord` 失败时回滚删附件；板面存 UTF-16 代理对安全且自动闭合未闭合代码围栏的摘要 + `[AUTO-OFFLOADED: original=<len> chars -> <path>]` 指针，附 JSON-safe 可选元数据 `offloaded` / `attachmentPath` / `originalLength`（同步更新 `src/protocol.js`、`client.js` 与 `post_message` 工具/桥回执及提示词）。
+- **`read_board{status:true}` 活锁/连续报错观测与 `monitor` 主动告警升级**：新增零写盘成本的尾部交替互 `@` 统计（`ping_pong_streak` / `ping_pong_pair`，遇 `coordinator` 终止、跳过 `monitor` 与非协调员零门铃心跳帖），以及复用持久化点的全局/成员级 `error_streak`（修复相同 `lastError` 文案提前返回漏累加、原生单轮 `agent/request-error` + `turn/end(error)` 去重只计 `+1`、区分唤醒期与执行期错误避免开跑前过早清零、成员 `kill`/恢复时按活跃成员收敛全局 `error_streak`、`monitor` 告警帖不误清全局计数）；升级 `MONITOR_SKILL_CONTENT`，即使仍有 `working` 成员，命中 `ping_pong_streak >= 6` 或 `error_streak >= 3` 时也会向 `@coordinator` 发出带防刷屏比对的极简告警。
+- **修复外部 ACP 成员动态收紧轮次时提示词读取持久化 `agyMode` 的漂移**：`index.js` 派发前解析当轮实际权限（成员保存权限与在线协调员当前策略取更严格者，只收紧不提权、**不改写成员持久化上限**；协调员未加载时沿用已保存权限，查协调员对象抛错时 fail-closed 降为 `plan`，在线协调员沙盒策略解析失败则拒绝派发），并以 `effectiveMode` 把该结果透传给 `buildAgyWorkerPromptEnvelope`，提示词准确区分 `plan` / `default` / 可写三分支、与当轮审批策略对齐（模式收紧时明确标注「保存上限」）。同步更新协调员技能段、ACP 主会话协调员前言、外部成员首轮与续接提示词：清理过时的「其它外部 MCP 工具一律被拒」与「`@` 回触发者」表述，明确本成员专属桥在提供单次批准项时自动放行、其他成员桥硬拒、其余外部 MCP 按宿主开放范围与当前模式裁决，以及漏发帖兜底归档至多提醒 `@coordinator`、绝不代敲同伴门铃；`README.md` 与 `docs/reference.md` 同步补齐 `add`（`agy_mode`、`replaceKilled`、`wait_for`）/ `model`（`agy_mode`）参数表、`status` 的 `members[]` 观测字段与外部 ACP 成员恢复顺序。
+
 ## [0.4.0] - 2026-12-06
 
 ### 新增 · ACP 主会话协调员支持（免 `/swarm` 随时拉起集群）
