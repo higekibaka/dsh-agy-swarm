@@ -1495,6 +1495,11 @@ function tryRequire(specifier) {
   return runtime.requireHostModule(specifier);
 }
 
+// Do not read an undeclared service on a Cordis Context if get() returned undefined.
+function optionalService(ctx, name) {
+  return typeof ctx?.get === 'function' ? ctx.get(name) : ctx?.[name];
+}
+
 /**
  * Lazy `@deepseek-ai/dsh-scope` access.
  *
@@ -2513,14 +2518,28 @@ class SwarmHostController {
     if (set.size === 0) this.creatingNames.delete(store.coordinatorSessionId);
   }
 
-  shouldExposeBoardTools(agent) {
-    const sessionId = agent?.id || agent?.session?.id || agent?.session?.header?.id;
-    if (!sessionId) return false;
+  // A cold resume reuses a Session id, NOT the Agent object. A roster name can
+  // also be reused after kill; neither identity alone authorizes a saved tool.
+  resolveToolMember(agent, forExecution = false) {
+    const sessionId = agent?.id;
+    if (this.disposed || !sessionId || optionalService(this.ctx, 'agents')?.get?.(sessionId) !== agent) {
+      return null;
+    }
     const resolved = this.stores.resolveSession(sessionId);
-    if (!resolved || !resolved.store.hasSwarm()) return false;
+    if (!resolved || resolved.store.closed || !resolved.store.hasSwarm()) return null;
+    // The first write after cold load can refresh the roster from disk. Check
+    // the exact member AFTER that refresh, before read cursors / wait / timers.
+    if (forExecution) resolved.store._ensureWriter();
     const member = resolved.store.getMember(resolved.memberName);
-    if (member?.killed) return false;
-    return true;
+    if (!member || member.sessionId !== sessionId || member.killed || member.backend === AGY_BACKEND) {
+      return null;
+    }
+    const monitor = member.role !== 'coordinator' && isMonitorRoleOrName(member.name, member.role);
+    return { ...resolved, member, monitor };
+  }
+
+  shouldExposeBoardTools(agent) {
+    return this.resolveToolMember(agent) !== null;
   }
 
   getSwarmSnapshot(sessionId) {
@@ -2584,7 +2603,9 @@ class SwarmHostController {
       throw new Error('Swarm 工具调用缺少有效的宿主 Agent 会话上下文');
     }
 
-    const existing = this.stores.resolveSession(sessionId);
+    // Only the public swarm entry may create a coordinator. A stale / unscoped
+    // board definition must fail before ensureCoordinator or any board mutation.
+    const existing = createIfCoordinator ? this.stores.resolveSession(sessionId) : this.resolveToolMember(agent, true);
     if (existing) {
       if (existing.memberName === 'coordinator') {
         const route = readAgentModelRoute(agent);
@@ -2636,72 +2657,55 @@ class SwarmHostController {
   async listAvailableModels({ probeAgy = false, includeBlocked = false } = {}) {
     const results = [];
     const seen = new Set();
-    const llm = this.ctx?.get?.('llm') || this.ctx?.llm;
+    const llm = optionalService(this.ctx, 'llm');
+    const collect = (provider, models) => {
+      if (typeof provider !== 'string' || !provider.trim() || !Array.isArray(models)) return;
+      // ACP routes never belong in the native catalog, even through the fallback.
+      if (isAgyModelRoute({ provider })) return;
+      for (const entry of models) {
+        const model = typeof entry === 'string' ? entry : entry?.id || entry?.model;
+        if (typeof model !== 'string' || !model.trim()) continue;
+        const key = provider + '/' + model;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        results.push({
+          provider, model, key,
+          name: entry?.name ? String(entry.name) : model,
+          description: entry?.description ? String(entry.description) : '',
+        });
+      }
+    };
 
-    if (llm && typeof llm.listProviders === 'function') {
-      let providers = [];
+    if (typeof llm?.listProviders === 'function') {
+      let providers;
       try {
-        providers = (await llm.listProviders()) || [];
+        providers = await llm.listProviders();
       } catch {
         providers = [];
       }
-      for (const item of providers) {
-        const providerId = typeof item === 'string' ? item : item?.id || item?.provider;
-        if (!providerId) continue;
-        // agy-acp / agy 路由绝不作为原生 DSH Worker 模型列出，统一由 _listAgyModelEntries 软探测接入。
-        const lowerPid = String(providerId).trim().toLowerCase();
-        if (lowerPid === 'agy-acp' || lowerPid === 'agy') continue;
-        let models = [];
+      for (const item of Array.isArray(providers) ? providers : []) {
+        const id = typeof item === 'string' ? item : item?.id || item?.provider;
+        if (!id || isAgyModelRoute({ provider: id })) continue;
         try {
-          if (typeof llm.listModels === 'function') {
-            models = (await llm.listModels(providerId)) || [];
-          }
+          collect(id, await llm.listModels?.(id));
         } catch {
-          models = [];
-        }
-        for (const m of models) {
-          const modelId = typeof m === 'string' ? m : m?.id || m?.model;
-          if (!modelId) continue;
-          const fullKey = `${providerId}/${modelId}`;
-          if (seen.has(fullKey)) continue;
-          seen.add(fullKey);
-          results.push({
-            provider: providerId,
-            model: modelId,
-            key: fullKey,
-            name: typeof m === 'object' && m?.name ? String(m.name) : modelId,
-            description: typeof m === 'object' && m?.description ? String(m.description) : '',
-          });
+          // One unavailable provider must not hide the others.
         }
       }
     }
 
     if (results.length === 0) {
-      const sc = this.ctx?.get?.('sessionController') || this.ctx?.sessionController;
-      if (sc && typeof sc.modelCatalog === 'function') {
-        try {
-          const cat = await sc.modelCatalog();
-          const list = Array.isArray(cat?.models) ? cat.models : Array.isArray(cat) ? cat : [];
-          for (const entry of list) {
-            const provider = entry?.provider || '';
-            const model = entry?.id || entry?.model || '';
-            if (!provider || !model) continue;
-            const lowerPid = String(provider).trim().toLowerCase();
-            if (lowerPid === 'agy-acp' || lowerPid === 'agy') continue;
-            const fullKey = `${provider}/${model}`;
-            if (seen.has(fullKey)) continue;
-            seen.add(fullKey);
-            results.push({
-              provider,
-              model,
-              key: fullKey,
-              name: entry?.name || model,
-              description: entry?.description || '',
-            });
-          }
-        } catch {
-          // ignore
-        }
+      // RC1 moved this API out of SessionController. Fall back only on
+      // absence, not on a rejected catalog request or an empty catalog.
+      const models = optionalService(this.ctx, 'modelController');
+      const catalog = typeof models?.catalog === 'function'
+        ? await models.catalog()
+        : await optionalService(this.ctx, 'sessionController')?.modelCatalog?.();
+      if (Array.isArray(catalog?.groups)) {
+        for (const group of catalog.groups) collect(group?.id, group?.models);
+      } else {
+        const flat = Array.isArray(catalog) ? catalog : catalog?.models;
+        for (const entry of Array.isArray(flat) ? flat : []) collect(entry?.provider, [entry]);
       }
     }
 
@@ -2917,7 +2921,7 @@ class SwarmHostController {
    * 纯 Node 离线单测与极简宿主因此都不会被误伤。
    */
   async _listRegisteredProviderIds() {
-    const llm = this.ctx?.get?.('llm') || this.ctx?.llm;
+    const llm = optionalService(this.ctx, 'llm');
     if (!llm || typeof llm.listProviders !== 'function') return null;
     let providers = [];
     try {
@@ -3188,6 +3192,16 @@ class SwarmHostController {
               ? { agentReasoningEffort: agentOptions.reasoningEffort }
               : {}),
           });
+          // AgentModel.current() prefers a recorded selection / last request
+          // (including inherited history) to agentOptions. Pin the vetted route
+          // during setup just like the host's own child manager, never on resume.
+          if (agentOptions?.provider && agentOptions?.model) {
+            appendEvent('model/selection', {
+              provider: agentOptions.provider,
+              model: agentOptions.model,
+              ...(agentOptions.reasoningEffort ? { reasoningEffort: agentOptions.reasoningEffort } : {}),
+            });
+          }
           // The captured delegation policy lands after any fork seed, so a
           // stale wide grant in the seed can never widen this child. An
           // UNRESOLVED mode still refuses to fork a seed that carries one.
@@ -3262,13 +3276,8 @@ class SwarmHostController {
    * (not killed) non-coordinator Worker of some swarm.
    */
   resolveWorkerMember(agent) {
-    const sessionId = agent?.id || agent?.session?.id || agent?.session?.header?.id;
-    if (!sessionId) return null;
-    const resolved = this.stores.resolveSession(sessionId);
-    if (!resolved) return null;
-    const member = resolved.store.getMember(resolved.memberName);
-    if (!member || member.killed || member.role === 'coordinator') return null;
-    return { store: resolved.store, member, coordinatorSessionId: resolved.coordinatorSessionId };
+    const resolved = this.resolveToolMember(agent);
+    return resolved?.member.role === 'coordinator' ? null : resolved;
   }
 
   /**
@@ -3291,24 +3300,18 @@ class SwarmHostController {
     });
   }
 
-  /** Host-level `when` gate for the Monitor-only tools. */
+  /** Shared visibility rule for the Monitor-only tools. */
   isMonitorAgent(agent) {
-    const resolved = this.resolveWorkerMember(agent);
-    if (!resolved) return false;
-    return isMonitorRoleOrName(resolved.member.name, resolved.member.role);
+    return this.resolveToolMember(agent)?.monitor === true;
   }
 
   /** Resolve the calling Monitor member or refuse (never silently no-op). */
   _requireActiveMonitor(exec) {
-    const resolved = this.resolveWorkerMember(exec?.agent);
-    if (!resolved) {
+    const resolved = this.resolveToolMember(exec?.agent, true);
+    if (!resolved?.monitor) {
       throw new Error('schedule / manage_task 仅对活跃的 Swarm Monitor 成员可用');
     }
-    const { store, member } = resolved;
-    if (!isMonitorRoleOrName(member.name, member.role)) {
-      throw new Error('schedule / manage_task 仅对活跃的 Swarm Monitor 成员可用');
-    }
-    return { store, member };
+    return resolved;
   }
 
   async executeMonitorScheduleTool(args, exec) {
@@ -3476,7 +3479,6 @@ class SwarmHostController {
       (async () => {
         const resumed = await agentsSvc.resume({
           resumeSessionId: member.sessionId,
-          ...(coordAgent ? { parentAgent: coordAgent } : {}),
           agentOptions,
           signal: opAbort.signal,
           setup: this._buildWorkerSetup({
@@ -4291,7 +4293,6 @@ class SwarmHostController {
             (async () => {
               const created = await agentsSvc.create({
                 sessionId: childSessionId,
-                ...(coordAgent ? { parentAgent: coordAgent } : {}),
                 meta,
                 ...(forkData
                   ? {
@@ -5899,13 +5900,22 @@ class SwarmHostController {
   }
 }
 
+// AGY probing and stateful actions must stay behind the exclusive barrier.
+function isSwarmModelsCatalogQuery(args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
+  return Object.hasOwn(args, 'action') && args.action === 'models' &&
+    (args.all === false || !('all' in args)) &&
+    Object.keys(args).every(key => key === 'action' || key === 'all');
+}
+
 function createSwarmTools(controller) {
   const swarmTool = buildToolCompat({
     name: 'swarm',
     deferLoading: true,
     description:
       'Manage the Swarm of agents collaborating on a shared message board. Actions: status, models, add, model, kill, title, channel.',
-    isConcurrencySafe: () => false,
+    isConcurrencySafe: isSwarmModelsCatalogQuery,
+    // Static legacy fallback stays exclusive; per-call hosts use the predicate above.
     executionMode: 'exclusive',
     parameters: {
       action: {
@@ -6150,9 +6160,7 @@ function createSwarmTools(controller) {
     execute: (args, exec) => controller.executeSwarmWaitTool(args, exec),
   });
 
-  // Monitor-only tools are registered ONCE at host level (see apply) and gated
-  // by `when: ({ agent }) => controller.isMonitorAgent(agent)`; the execute path
-  // resolves the calling monitor, so a non-monitor call is refused loudly.
+  // Discovery is scoped; execution still resolves the live Monitor again.
   const scheduleTool = buildToolCompat({
     name: 'schedule',
     deferLoading: false,
@@ -6379,6 +6387,65 @@ function injectService(ctx, serviceName, callback) {
     ctx.inject([serviceName], (subCtx) => callback(subCtx));
   } else if (ctx && (ctx[serviceName] || ctx.get?.(serviceName))) {
     callback(ctx);
+  }
+}
+
+/**
+ * RC1 tools.include() accepts a live { get, getAll } source. This is the
+ * pull equivalent of pipeline.AgentToolRegistry.set(agent, names): reading
+ * the exact live Agent and current roster on every lookup needs no mirror,
+ * initial agents.list() scan or create / restore / role change event races.
+ * Only the unscoped catalog (for restrictions and ordering) sees all names.
+ */
+function mountSwarmTools(tools, controller) {
+  const scoped = typeof tools.include === 'function';
+  if (!scoped && !(typeof tools.resolve === 'function' && typeof tools.executable === 'function')) {
+    throw new Error('Swarm: 宿主缺少 tools.include 或旧版工具激活接口，拒绝注册无条件工具');
+  }
+  let active = true;
+  const unregister = [];
+  const dispose = () => {
+    active = false; // invalidate step snapshots even if only the tools service was replaced
+    for (const off of unregister.splice(0).reverse()) off();
+  };
+  const bind = (definition) => ({
+    ...definition,
+    async execute(args, exec) {
+      if (!active || controller.disposed) throw new Error('Swarm 工具已卸载');
+      return definition.execute(args, exec);
+    },
+  });
+  const defs = createSwarmTools(controller);
+  const board = [defs.postMessageTool, defs.readBoardTool, defs.swarmWaitTool].map(bind);
+  const monitor = [defs.scheduleTool, defs.manageTaskTool].map(bind);
+  try {
+    unregister.push(tools.register(bind(defs.swarmTool)));
+    if (scoped) {
+      const all = [...board, ...monitor];
+      const names = new Set(all.map(tool => tool.name));
+      const getAll = (scope) => {
+        if (!active || controller.disposed) return [];
+        if (scope === undefined) return all;
+        const resolved = controller.resolveToolMember(scope);
+        if (!resolved) return [];
+        return resolved.monitor ? all : board;
+      };
+      unregister.push(tools.include({
+        getAll,
+        get: (name, scope) => names.has(name) ? getAll(scope).find(t => t.name === name) : undefined,
+      }));
+    } else {
+      // rc5 is the only host with step activation. Never retry a failed RC1
+      // include as register(tool, { when }): it silently ignores the condition.
+      const boardWhen = { when: ({ agent }) => active && controller.shouldExposeBoardTools(agent) };
+      const monitorWhen = { when: ({ agent }) => active && controller.isMonitorAgent(agent) };
+      for (const tool of board) unregister.push(tools.register(tool, boardWhen));
+      for (const tool of monitor) unregister.push(tools.register(tool, monitorWhen));
+    }
+    return dispose;
+  } catch (error) {
+    dispose();
+    throw error;
   }
 }
 
@@ -6679,15 +6746,6 @@ function apply(ctx, config = {}) {
     ctx.effect(() => () => controller.dispose(), 'dsh-swarm: dispose controller');
   }
 
-  const {
-    swarmTool,
-    postMessageTool,
-    readBoardTool,
-    swarmWaitTool,
-    scheduleTool,
-    manageTaskTool,
-  } = createSwarmTools(controller);
-
   // ONE host-level registration for the worker brief: the section resolves the
   // calling agent per turn and returns '' for every non-worker session, so the
   // roster's cwd/channels stay authoritative without per-child closures.
@@ -6708,22 +6766,9 @@ function apply(ctx, config = {}) {
   });
 
   injectService(ctx, 'tools', (tctx) => {
-    const register = (tool, opts) => {
-      if (typeof tctx.effect === 'function') {
-        tctx.effect(() => tctx.tools.register(tool, opts), `dsh-swarm: tool ${tool.name}`);
-      } else {
-        tctx.tools.register(tool, opts);
-      }
-    };
-    register(swarmTool);
-    const boardWhen = { when: ({ agent }) => controller.shouldExposeBoardTools(agent) };
-    register(postMessageTool, boardWhen);
-    register(readBoardTool, boardWhen);
-    register(swarmWaitTool, boardWhen);
-    // Monitor-only tools: registered once, gated per session.
-    const monitorWhen = { when: ({ agent }) => controller.isMonitorAgent(agent) };
-    register(scheduleTool, monitorWhen);
-    register(manageTaskTool, monitorWhen);
+    const mount = () => mountSwarmTools(tctx.tools, controller);
+    if (typeof tctx.effect === 'function') tctx.effect(mount, 'dsh-swarm: scoped tools');
+    else mount();
   });
 
   injectService(ctx, 'commands', (cctx) => {

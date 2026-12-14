@@ -18,6 +18,7 @@ const protocol = require('../src/protocol.js');
 const boardStoreMod = require('../src/board-store.js');
 const promptsMod = require('../src/prompts.js');
 const hostPlugin = require('../index.js');
+const { requireHostModule } = require('../runtime.js');
 const clientMod = require('../client.js');
 
 const { BoardStore, SwarmStoreManager, parseMessageDoorbells, expandAddSpecs } = boardStoreMod;
@@ -53,6 +54,7 @@ async function waitFor(predicate, timeoutMs = 1500, label = 'condition') {
  */
 function createMockHostEnv(baseDir, coordCwd = process.cwd(), options = {}) {
   const registeredTools = new Map();
+  const included = new Set();
   const registeredCommands = new Map();
   const registeredSkills = new Map();
   const typertRegistrations = [];
@@ -121,13 +123,13 @@ function createMockHostEnv(baseDir, coordCwd = process.cwd(), options = {}) {
     const session = {
       id: sessionId,
       header,
-      append(type, data) {
+      append(type, data, intent = {}) {
         if (opts.failAppend || env.failSessionAppend) {
           const err = new Error('ENOSPC: no space left on device, write');
           err.code = 'ENOSPC';
           throw err;
         }
-        const ev = { seq: seedEvents.length + appendedEvents.length, type, data };
+        const ev = { seq: seedEvents.length + appendedEvents.length, time: 1, type, data, ...intent };
         appendedEvents.push(ev);
         return ev;
       },
@@ -257,6 +259,8 @@ function createMockHostEnv(baseDir, coordCwd = process.cwd(), options = {}) {
     ...(Array.isArray(options.coordinatorSeed) ? { seed: options.coordinatorSeed } : {}),
   });
 
+  for (const id of options.existingAgents || []) makeMockAgent(id);
+
   const ctx = {
     root: {
       reflect: { props: {} },
@@ -274,7 +278,15 @@ function createMockHostEnv(baseDir, coordCwd = process.cwd(), options = {}) {
       if (typeof cleanup === 'function') disposers.push(cleanup);
     },
     inject(deps, cb) {
+      const first = disposers.length;
       cb(ctx);
+      if (deps.includes('tools')) {
+        const count = disposers.length - first;
+        env.remountTools = async () => {
+          for (const cleanup of disposers.splice(first, count).reverse()) await cleanup();
+          ctx.inject(deps, cb);
+        };
+      }
     },
     on(eventName, handler) {
       const list = eventListeners.get(eventName) || [];
@@ -302,10 +314,32 @@ function createMockHostEnv(baseDir, coordCwd = process.cwd(), options = {}) {
       return this[name] ?? providedServices.get(name);
     },
     tools: {
-      register(tool, opts) {
-        registeredTools.set(tool.name, { tool, opts });
+      // Both registrars have length 1. RC1 ignores extra arguments entirely.
+      register(tool, opts = {}) {
+        registeredTools.set(tool.name, { tool, opts: options.hostApi ? {} : opts });
         return () => registeredTools.delete(tool.name);
       },
+      ...(options.hostApi === 'rc1' ? {
+        include(source) {
+          if (options.failInclude) throw new Error('tool composition conflict');
+          included.add(source);
+          return () => included.delete(source);
+        },
+        get(name, scope) {
+          return registeredTools.get(name)?.tool ?? [...included].map(s => s.get(name, scope)).find(Boolean);
+        },
+        getAll(scope) {
+          return [...registeredTools.values()].map(r => r.tool).concat([...included].flatMap(s => s.getAll(scope)));
+        },
+      } : options.hostApi ? {} : {
+        // These activation APIs exist only on the rc5 service.
+        async resolve({ agent }) {
+          return [...registeredTools.values()].filter(({ opts }) => !opts.when || opts.when({ agent }));
+        },
+        executable(name, _scope, admitted) {
+          return admitted.find(({ tool }) => tool.name === name)?.tool;
+        },
+      }),
     },
     commands: {
       register(def) {
@@ -414,6 +448,7 @@ function createMockHostEnv(baseDir, coordCwd = process.cwd(), options = {}) {
       get: (id) => sessionsMap.get(id),
     },
     agents: {
+      list: () => [...agentsMap.values()],
       get: (id) => agentsMap.get(id),
       async create(createOptions) {
         createCalls.push(createOptions);
@@ -433,6 +468,7 @@ function createMockHostEnv(baseDir, coordCwd = process.cwd(), options = {}) {
         if (typeof createOptions.setup === 'function') {
           await createOptions.setup(child.ctx, child);
         }
+        if (options.hostApi === 'rc1') await ctx.emit('agent/created', { agent: child, source: 'create' });
         let handleDisposed = false;
         const handle = {
           agent: child,
@@ -477,6 +513,7 @@ function createMockHostEnv(baseDir, coordCwd = process.cwd(), options = {}) {
         if (typeof resumeOptions.setup === 'function') {
           await resumeOptions.setup(child.ctx, child);
         }
+        if (options.hostApi === 'rc1') await ctx.emit('agent/created', { agent: child, source: 'resume' });
         let handleDisposed = false;
         const handle = {
           agent: child,
@@ -556,6 +593,8 @@ function createMockHostEnv(baseDir, coordCwd = process.cwd(), options = {}) {
     ctx,
     env,
     coordinatorAgent,
+    included,
+    makeMockAgent,
     registeredTools,
     registeredCommands,
     registeredSkills,
@@ -577,6 +616,292 @@ function createMockHostEnv(baseDir, coordCwd = process.cwd(), options = {}) {
   };
 }
 
+
+// The assistant requests the call before tool/call records that it started.
+// A lone tool/call is not a pending request in DSH's ToolCallRecovery.
+function pendingReadBoardEvents(callId) {
+  const call = { name: 'read_board', arguments: '{}' };
+  return [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'step/start', data: { turn: 1, step: 1 } },
+    {
+      type: 'assistant/message', surfaceOp: 'append',
+      data: {
+        turn: 1, step: 1, stream: [],
+        message: {
+          id: 'assistant-' + callId, role: 'assistant',
+          source: { kind: 'model', provider: 'vendor', model: 'offline' },
+          content: [{ type: 'tool-call', id: callId, ...call }],
+        },
+      },
+    },
+    { type: 'tool/call', data: { turn: 1, step: 1, callId, ...call } },
+  ].map((event, seq) => ({ seq, time: 1, ...event }));
+}
+
+function assertClosedReadBoardCall({ seed, inheritedEventCount }, callId) {
+  const tail = seed.slice(inheritedEventCount);
+  assert.deepEqual(tail.map(e => e.type), ['session/end-seed', 'tool/result', 'step/end', 'turn/end']);
+  assert.equal(tail[0].data.inherited, true);
+  assert.equal(tail.at(-1).data.reason.kind, 'forked');
+  const result = tail[1];
+  assert.equal(result.data.error.code, 'TOOL_OUTCOME_UNKNOWN');
+  if (typeof requireHostModule('@deepseek-ai/dsh-session')?.buildForkSeed === 'function') {
+    const { message } = result.data;
+    assert.equal(result.surfaceOp, 'append');
+    assert.deepEqual(result.sourceEventSeqs, [inheritedEventCount - 1]);
+    assert.equal(message.role, 'tool');
+    assert.deepEqual(message.source, { kind: 'tool', callId });
+    assert.equal(message.toolCallId, callId);
+    assert.equal(message.isError, true);
+  } else {
+    assert.equal(result.data.callId, callId);
+    assert.equal(result.data.name, 'read_board');
+    assert.equal(result.data.isError, true);
+  }
+}
+
+const boardNames = ['post_message', 'read_board', 'swarm_wait'];
+const monitorNames = [...boardNames, 'schedule', 'manage_task'];
+
+function checkScope(host, scope, expected) {
+  const names = ['swarm', ...expected].sort();
+  const tools = host.ctx.tools;
+  assert.deepEqual(tools.getAll(scope).map(t => t.name).sort(), names,
+    'RC1 visible set for ' + (scope?.id || 'unscoped catalog'));
+  for (const name of ['swarm', ...monitorNames]) {
+    assert.equal(tools.get(name, scope)?.name, names.includes(name) ? name : undefined,
+      'scoped lookup: ' + name);
+  }
+}
+
+async function checkNoAccess(tools, agent) {
+  const calls = {
+    post_message: { text: 'stale call' }, read_board: { status: true }, swarm_wait: { since: 0 },
+    schedule: { Prompt: 'stale call', DurationSeconds: 600 }, manage_task: { Action: 'list' },
+  };
+  for (const tool of tools) {
+    await assert.rejects(() => tool.execute(calls[tool.name], {
+      agent, concludeTurn() { assert.fail('must not park an unauthorized caller'); },
+    }), /Swarm|未加入|未加载|已关闭|已卸载/, tool.name + ' must recheck the actual caller');
+  }
+}
+
+test('RC1 CJS: live scopes follow both creation paths, roles, kill and name reuse (no ACP)', async () => {
+  const dir = makeTempDir();
+  const host = createMockHostEnv(dir, dir, { hostApi: 'rc1' });
+  const { ctx, mounted: { controller }, coordinatorAgent: lead, agentsMap } = host;
+  const tools = ctx.tools;
+  try {
+    assert.equal(ctx.get('agyAcp'), undefined);
+    assert.equal(tools.register.length, 1);
+    checkScope(host, lead, []);
+    checkScope(host, undefined, monitorNames); // RC1 uses this catalog to validate restrictions.
+    assert.equal(host.included.size, 1);
+    const saved = monitorNames.map(name => tools.get(name));
+    await checkNoAccess(saved, undefined);
+    await checkNoAccess(saved, lead);
+    const swarm = tools.get('swarm', lead);
+    await swarm.execute({ action: 'models' }, { agent: lead });
+    checkScope(host, lead, []);
+    await swarm.execute({ action: 'status' }, { agent: lead });
+    checkScope(host, lead, boardNames);
+    const second = host.makeMockAgent('second-session');
+    await ctx.emit('agent/created', { agent: second });
+    checkScope(host, second, []);
+    host.registeredCommands.get('swarm').handler({ agent: second, rawInput: 'status' });
+    checkScope(host, second, boardNames);
+    const add = async (name, extra = {}) => {
+      const result = await swarm.execute({ action: 'add', name, brief: 'offline', ...extra }, { agent: lead });
+      return agentsMap.get(result.added[0].sessionId);
+    };
+    const worker = await add('worker');
+    const monitor = await add('monitor');
+    checkScope(host, worker, boardNames);
+    checkScope(host, monitor, monitorNames);
+    checkScope(host, { ...monitor }, []); // same id, not the live instance
+    await checkNoAccess(saved, { ...monitor });
+    await checkNoAccess(saved.slice(3), worker);
+    const store = controller.stores.resolveSession(lead.id).store;
+    const row = store.getMember('worker');
+    row.role = 'monitor';
+    store._persistState();
+    checkScope(host, worker, monitorNames);
+    row.role = 'worker';
+    store._persistState();
+    checkScope(host, worker, boardNames);
+    await checkNoAccess(saved.slice(3), worker);
+    await swarm.execute({ action: 'kill', name: 'monitor' }, { agent: lead });
+    checkScope(host, monitor, []);
+    const replacement = await add('monitor', { replaceKilled: true });
+    checkScope(host, replacement, monitorNames);
+    checkScope(host, monitor, []);
+    const head = store.state.head;
+    await checkNoAccess(saved, monitor);
+    assert.equal(store.state.head, head);
+    assert.equal(controller.monitorTasks.size, 0);
+    const stranger = host.makeMockAgent('unrelated');
+    checkScope(host, stranger, []);
+    await checkNoAccess(saved, stranger);
+    assert.equal(controller.stores.resolveSession(stranger.id), null);
+    // Replace only the tools service. The controller and the same Agent are
+    // still live, but the previous PTC step's bindings are no longer valid.
+    await host.env.remountTools();
+    assert.equal(host.included.size, 1);
+    checkScope(host, lead, boardNames);
+    checkScope(host, worker, boardNames);
+    await checkNoAccess(saved, lead);
+    assert.ok(await tools.get('read_board', lead).execute({ status: true }, { agent: lead }));
+    delete ctx.agents;
+    checkScope(host, lead, []);
+    await checkNoAccess(monitorNames.map(name => tools.get(name)), lead);
+  } finally {
+    await host.disposeAll();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RC1 CJS: pre-existing sessions, warm and cold restoration, teardown and reload', async () => {
+  const dir = makeTempDir();
+  const store = new BoardStore('lead-id', { baseDir: dir });
+  store.ensureCoordinator({ cwd: dir });
+  store.registerMember({ name: 'monitor', sessionId: 'mon-id' });
+  store.registerMember({ name: 'worker', sessionId: 'worker-id' });
+  store.close();
+  const open = () => createMockHostEnv(dir, dir, {
+    hostApi: 'rc1', coordinatorSessionId: 'lead-id', existingAgents: ['mon-id', 'worker-id', 'unrelated'],
+  });
+  let host = open();
+  try {
+    const { ctx, agentsMap, mounted: { controller } } = host;
+    const monitor = agentsMap.get('mon-id');
+    checkScope(host, agentsMap.get('unrelated'), []);
+    checkScope(host, host.coordinatorAgent, boardNames);
+    checkScope(host, agentsMap.get('worker-id'), boardNames);
+    checkScope(host, monitor, monitorNames);
+    const saved = monitorNames.map(name => ctx.tools.get(name, monitor));
+    const { store: active } = controller.stores.resolveSession(monitor.id);
+    const row = active.getMember('monitor');
+    assert.equal(await controller._ensureMemberLiveAgent(active, row), monitor);
+    agentsMap.delete(monitor.id);
+    await ctx.emit('agent/disposed', { agent: monitor });
+    checkScope(host, monitor, []);
+    await checkNoAccess(saved, monitor);
+    const resumed = await controller._ensureMemberLiveAgent(active, row);
+    assert.notEqual(resumed, monitor);
+    checkScope(host, resumed, monitorNames);
+    checkScope(host, monitor, []);
+    await checkNoAccess(saved, monitor);
+    assert.equal(host.resumeCalls[0].parentAgent, undefined);
+    assert.equal(resumed.session.snapshotEvents().some(e => e.type === 'model/selection'), false);
+    const lead = host.coordinatorAgent;
+    assert.ok(await saved[1].execute({ status: true }, { agent: resumed }));
+    await host.disposeAll();
+    assert.equal(host.included.size, 0);
+    assert.deepEqual(ctx.tools.getAll(lead), []);
+    await checkNoAccess(saved, lead);
+    host = open();
+    checkScope(host, host.coordinatorAgent, boardNames);
+    checkScope(host, host.agentsMap.get('mon-id'), monitorNames);
+    checkScope(host, host.agentsMap.get('unrelated'), []);
+    await checkNoAccess(saved, host.coordinatorAgent);
+  } finally {
+    await host.disposeAll();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('rc5 activation is explicit; missing and failing RC1 services never register unconditional tools', async () => {
+  const dir = makeTempDir();
+  const host = createMockHostEnv(dir, dir);
+  try {
+    const { ctx: { tools }, coordinatorAgent: agent } = host;
+    assert.equal(tools.register.length, 1);
+    assert.deepEqual((await tools.resolve({ agent })).map(x => x.tool.name), ['swarm']);
+    await host.registeredTools.get('swarm').tool.execute({ action: 'status' }, { agent });
+    assert.deepEqual((await tools.resolve({ agent })).map(x => x.tool.name), ['swarm', ...boardNames]);
+    assert.throws(() => createMockHostEnv(dir, dir, { hostApi: 'unknown' }), /tool|工具/);
+    assert.throws(() => createMockHostEnv(dir, dir, { hostApi: 'rc1', failInclude: true }), /composition conflict/);
+  } finally {
+    await host.disposeAll();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RC1 modelController.catalog and rc5 sessionController.modelCatalog: groups, policy and errors', async () => {
+  const dir = makeTempDir();
+  const services = {};
+  const ctx = { get: name => services[name] };
+  // Optional services must be obtained through get(), not undeclared hard dependencies.
+  const controller = new SwarmHostController(ctx, { baseDir: dir, blockedModels: ['native/hidden'] });
+  try {
+    let legacyReads = 0;
+    services.sessionController = {
+      async modelCatalog() {
+        ++legacyReads;
+        return { groups: [{ id: 'legacy', models: [{ id: 'old' }] }] };
+      },
+    };
+    const catalog = {
+      groups: [
+        { id: 'native', models: [{ id: 'one', name: 'First' }, { id: 'one' }, { id: 'hidden' }] },
+        { id: 'agy-acp', models: [{ id: 'no-native' }] },
+        { id: 'agy', models: [{ id: 'alias' }] },
+      ],
+      failures: [{ id: 'failed', message: 'offline' }],
+    };
+    services.modelController = { catalog: async () => catalog };
+    const list = () => controller.listAvailableModels();
+    assert.deepEqual((await list()).map(m => m.key), ['native/one']);
+    assert.equal((await controller.resolveRequestedModel('First')).modelDisplay, 'native/one');
+    assert.deepEqual((await controller.listSwarmModelsResult()).models.map(m => [m.key, m.allowed]),
+      [['native/one', true], ['native/hidden', false]]);
+    assert.equal(legacyReads, 0);
+    services.modelController.catalog = async () => { throw new Error('catalog unavailable'); };
+    await assert.rejects(list, /catalog unavailable/);
+    assert.equal(legacyReads, 0, 'never hide a failed RC1 catalog behind stale session data');
+    delete services.modelController;
+    assert.deepEqual((await list()).map(m => m.key), ['legacy/old']);
+    assert.equal(legacyReads, 1);
+    services.sessionController.modelCatalog = async () => ({ models: [{ provider: 'flat', model: 'two' }] });
+    assert.deepEqual((await list()).map(m => m.key), ['flat/two']);
+    services.llm = { listProviders: () => [{ id: 'direct' }], listModels: () => [{ id: 'three' }] };
+    assert.deepEqual((await list()).map(m => m.key), ['direct/three']);
+  } finally {
+    await controller.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RC1 fork: child model/selection overrides the inherited request route before its first step', async () => {
+  const dir = makeTempDir();
+  const host = createMockHostEnv(dir, dir, {
+    hostApi: 'rc1', coordinatorSeed: [{ seq: 0, time: 1, type: 'model/selection',
+      data: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' } }],
+  });
+  try {
+    const lead = host.coordinatorAgent;
+    const swarm = host.ctx.tools.get('swarm', lead);
+    const result = await swarm.execute({
+      action: 'add', name: 'forked', brief: 'offline', fork: true, model: 'anthropic/claude-sonnet-4-5',
+    }, { agent: lead });
+    const child = host.agentsMap.get(result.added[0].sessionId);
+    const events = child.session.snapshotEvents();
+    const selections = events.filter(e => e.type === 'model/selection');
+    assert.deepEqual(selections.at(-1).data, { provider: 'anthropic', model: 'claude-sonnet-4-5' });
+    assert.ok(selections.at(-1).seq > events.find(e => e.type === 'session/end-seed').seq);
+    assert.equal(host.createCalls[0].parentAgent, undefined);
+    assert.equal(host.createCalls[0].meta.isSeeded, true);
+    assert.equal(host.createCalls[0].inheritedEventCount, 1);
+    const direct = await swarm.execute({ action: 'add', name: 'fresh', brief: 'offline' }, { agent: lead });
+    const fresh = host.agentsMap.get(direct.added[0].sessionId);
+    assert.deepEqual(fresh.session.snapshotEvents().find(e => e.type === 'model/selection').data,
+      { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' });
+  } finally {
+    await host.disposeAll();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('1. Manifest, locale metadata, and Host <-> Client protocol parity (%ZZ safety)', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'package.json'), 'utf8'));
@@ -1107,13 +1432,11 @@ test('3. Host lifecycle: dynamic visibility, v3 descriptor/catalog, cold resume,
     const modelsRes = await swarmTool.execute({ action: 'models', all: true }, { agent: coordinatorAgent });
     assert.equal(modelsRes.total_configured, 3);
 
-    coordinatorAgent.session.append('turn/start', { turn: 1 });
-    coordinatorAgent.session.append('step/start', { step: 1 });
-    coordinatorAgent.session.append('tool/call', { callId: 'call_open_1', name: 'read_board', args: {} });
-
+    for (const { type, data, surfaceOp } of pendingReadBoardEvents('call_open_1')) {
+      coordinatorAgent.session.append(type, data, surfaceOp ? { surfaceOp } : undefined);
+    }
     const balanced = buildBalancedForkSeed(coordinatorAgent.session.snapshotEvents());
-    assert.ok(balanced.seed.some((e) => e.type === 'tool/result' && e.data?.callId === 'call_open_1'));
-    assert.equal(balanced.seed.at(-1).type, 'turn/end');
+    assertClosedReadBoardCall(balanced, 'call_open_1');
 
     // Fork is COORDINATOR-ONLY: `fork: true` and the compatible string
     // "coordinator" both seed from the caller's own history.
@@ -1324,25 +1647,36 @@ test('4. Host-native worktree: workspace:"share" delegates ctx.worktrees.create 
     const wtEvent = shareAgent._debug.appendedEvents.find((e) => e.type === 'plugin:worktree/created');
     assert.ok(wtEvent, 'the host worktree service appends plugin:worktree/created on the child');
 
-    // (c) the removed branch (git clone) mode fails loudly, before any allocation.
+    // (c) The host's defineTool validates the enum before the controller runs.
+    // Check the exact schema violation AND exercise the controller's own guard.
+    const dshTools = requireHostModule('@deepseek-ai/dsh-tools');
     const createCountBefore = env.createCalls.length;
-    await assert.rejects(
-      () =>
-        swarmTool.execute(
-          { action: 'add', name: 'clone-author', brief: 'Edit in clone', workspace: 'branch' },
-          { agent: env.coordinatorAgent }
-        ),
-      /已移除 branch/
-    );
-    assert.equal(env.createCalls.length, createCountBefore, 'branch must not create a child');
-    await assert.rejects(
-      () =>
-        swarmTool.execute(
-          { action: 'add', name: 'weird-ws', brief: 'x', workspace: 'detached' },
-          { agent: env.coordinatorAgent }
-        ),
-      /不支持的 workspace/
-    );
+    const worktreesBefore = env.worktreeCreateCalls.length;
+    const sessionsBefore = env.sessionsMap.size;
+    const roster = controller.stores.resolveSession(shareSid).store;
+    for (const [workspace, name, localError] of [
+      ['branch', 'clone-author', /已移除 branch/],
+      ['detached', 'weird-ws', /不支持的 workspace 模式 "detached"/],
+    ]) {
+      const request = { action: 'add', name, brief: 'invalid workspace', workspace };
+      const exec = { agent: env.coordinatorAgent };
+      await assert.rejects(() => swarmTool.execute(request, exec), error => {
+        if (typeof dshTools?.defineTool === 'function') {
+          assert.ok(error instanceof dshTools.ToolArgsError);
+          assert.equal(error.code, 'INVALID_ARGS');
+          assert.deepEqual(error.violations, ['"workspace" must be one of ["inherit","share"]']);
+        } else {
+          assert.match(error.message, localError);
+        }
+        return true;
+      });
+      await assert.rejects(() => controller.executeSwarmTool(request, exec), localError);
+      assert.equal(env.createCalls.length, createCountBefore, workspace + ' must not create a child');
+      assert.equal(env.worktreeCreateCalls.length, worktreesBefore, workspace + ' must not allocate a worktree');
+      assert.equal(env.sessionsMap.size, sessionsBefore, workspace + ' must not allocate a session');
+      assert.equal(roster.getMember(name), undefined, workspace + ' must not reserve a roster entry');
+      assert.equal(env.coordinatorAgent.session.header.cwd, coordinatorCwdBefore);
+    }
 
     // (d) kill never deletes a worktree: reclamation belongs to the host.
     const kill = await swarmTool.execute(
@@ -1716,13 +2050,8 @@ test('6. In-process SDK contract verification (no app.asar subprocess probe)', a
   assert.equal(hostPlugin.parseCronIntervalMs('*/3 * * * *'), 180000);
   assert.equal(hostPlugin.parseCronIntervalMs('* * * * *'), 60000);
   assert.throws(() => hostPlugin.parseCronIntervalMs('0 9 * * *'), /复杂日历|不支持/);
-  const balanced = hostPlugin.buildBalancedForkSeed([
-    { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
-    { type: 'step/start', seq: 1, time: 1, data: { step: 1 } },
-    { type: 'tool/call', seq: 2, time: 1, data: { callId: 'c1', name: 'read_board' } },
-  ]);
-  assert.ok(balanced.seed.some((e) => e.type === 'tool/result' && e.data?.callId === 'c1'));
-  assert.equal(balanced.seed.at(-1).type, 'turn/end');
+  const balanced = hostPlugin.buildBalancedForkSeed(pendingReadBoardEvents('c1'));
+  assertClosedReadBoardCall(balanced, 'c1');
 
   // Remote service contract is a stream-capable duck type in-process.
   const tmpDir = makeTempDir();
@@ -5641,6 +5970,41 @@ test('47. error_streak 端到端生命周期：单轮双事件去重(+1)、多�
   } finally {
     await env.disposeAll();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('48. Only ordinary swarm model listings may run concurrently; probes and state changes stay exclusive', async () => {
+  const dir = makeTempDir();
+  const env = createMockHostEnv(dir, dir);
+  try {
+    const swarm = env.registeredTools.get('swarm').tool;
+    assert.equal(swarm.executionMode, 'exclusive', 'static fallback on older hosts');
+    assert.equal(swarm.isConcurrencySafe({ action: 'models' }), true);
+    assert.equal(swarm.isConcurrencySafe({ action: 'models', all: false }), true);
+    for (const all of [true, 'false', 0, 1, null, {}, []]) {
+      assert.equal(swarm.isConcurrencySafe({ action: 'models', all }), false);
+    }
+    for (const action of ['status', 'channel', 'title', 'add', 'kill', 'model', 'unknown']) {
+      assert.equal(swarm.isConcurrencySafe({ action }), false, action);
+    }
+    assert.equal(swarm.isConcurrencySafe({ action: 'models', name: 'unexpected' }), false);
+    const calls = [];
+    env.ctx.agyAcp = {
+      async runDirectTurn() {},
+      async listModels({ probe }) { calls.push(['probe', probe]); return [{ id: 'probed' }]; },
+      peekModels() { calls.push(['peek']); return [{ id: 'cached' }]; },
+    };
+    const exec = { agent: env.coordinatorAgent };
+    for (const args of [{ action: 'models' }, { action: 'models', all: false }]) {
+      const result = await swarm.execute(args, exec);
+      assert.ok(result.models.some((m) => m.key === 'agy-acp/cached'));
+    }
+    const result = await swarm.execute({ action: 'models', all: true }, exec);
+    assert.ok(result.models.some((m) => m.key === 'agy-acp/probed'));
+    assert.deepEqual(calls, [['peek'], ['peek'], ['probe', true]]);
+  } finally {
+    await env.disposeAll();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -10,6 +10,13 @@
 
 ---
 
+## 0.5.1 · DSH 兼容性与模型目录并发
+
+- DSH 0.3.0-rc.1 通过 `ctx.tools.include()` 动态提供工具，0.2.2-rc.5 继续使用 `when`。普通会话只有 `swarm`；加入集群后才有 `post_message`、`read_board` 和 `swarm_wait`。只有监控成员额外获得 `schedule` 和 `manage_task`。工具执行时再次核对当前 Agent 和成员身份；旧会话句柄、已终止成员或已卸载插件不能沿用此前取得的工具。
+- 模型目录仍优先读取宿主 LLM 服务。没有原生条目时，使用新版 `modelController.catalog()` 或旧版 `sessionController.modelCatalog()`。派生时在子会话记录通过派发权限检查的模型，避免分叉历史覆盖指定路由。
+- `swarm` 工具仅在普通模型目录查询（`action:"models"` 且省略 `all` 或严格 `all:false`）时按调用参数标记为可并行；`all:true` 探测、`status`、频道、写操作及未知/畸形参数默认独占。`read_board` 保持并行，其余工具保持独占；老宿主静态 `executionMode` 回退仍为独占，不并行化 provider 内部循环。
+- 以上为离线双版本模拟覆盖，不代表已在目标桌面安装或调用真实模型。
+
 ## 为什么不是「再写一个编排框架」
 
 大多数多智能体方案把注意力花在拓扑上，真正吃掉预算的是**等待**：轮询留言、等待子任务、把上下文反复灌进每个成员。Swarm 用三个约束把它压掉：
@@ -131,7 +138,7 @@ npm install dsh-agy-swarm
 ## 目录结构
 
 ```
-index.js                  Host Cordis 插件：Config、四工具、Typert 服务、成员生命周期
+index.js                  Host Cordis 插件：Config、主入口与五个条件工具、Typert 服务、成员生命周期
 client.js                 Desktop 右侧栏面板 / 顶栏按钮 / 工具卡片渲染 / 设置页
 runtime.js                宿主 @deepseek-ai/schemastery 惰性加载（缺省回退零依赖 Schema）
 src/protocol.js           前后端共享快照协议与 Typert 描述符
